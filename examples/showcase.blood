@@ -1,0 +1,33 @@
+// bloodc 0.3 showcase: capturing closures, Map, interpolation, destructuring
+pub fn main() {
+    let mut scores: Map<str, i64> = Map.new()
+    let names = ["kian", "sara", "reza", "kian", "sara", "kian"]
+    for name in names {
+        scores.set(name, scores.get_or(name, 0) + 1)
+    }
+    for name in scores.keys() {
+        println("{name}: {scores.get_or(name, 0)}")
+    }
+
+    let threshold = 1
+    let popular = scores.values().filter(|n: i64| n > threshold)
+    println("popular: {popular.len()}, total: {scores.values().sum()}")
+
+    let mut total = 0
+    let accumulate = |x: i64| { total += x }
+    for n in [10, 20, 12] {
+        accumulate(n)
+    }
+    println("total = {total}")
+
+    let (quotient, remainder) = (17 / 5, 17 % 5)
+    println("17 / 5 = {quotient} remainder {remainder}")
+}
+
+test "map counting" {
+    let mut counts: Map<str, i64> = Map.new()
+    counts.set("a", counts.get_or("a", 0) + 1)
+    counts.set("a", counts.get_or("a", 0) + 1)
+    assert counts.get_or("a", 0) == 2
+    assert counts.len() == 1
+}

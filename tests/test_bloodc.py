@@ -361,3 +361,82 @@ class V02Tests(unittest.TestCase):
                 "pub fn main() {\n    println(nope)\n}\n")
             self.assertIn("println(nope)", formatted)
             self.assertIn("^", formatted)
+
+
+class V03Tests(unittest.TestCase):
+    def test_capturing_closures(self):
+        out = run("""
+            pub fn main() {
+                let factor = 10
+                let scale = |x: i64| x * factor
+                println(scale(4))
+                let mut total = 0
+                let add = |x: i64| { total += x }
+                add(5)
+                add(7)
+                println(total)
+                let xs = [1, 2, 3]
+                println(xs.map(|x: i64| x + factor).sum())
+            }
+        """).stdout
+        self.assertEqual(out, "40\n12\n36\n")
+
+    def test_map(self):
+        out = run("""
+            pub fn main() {
+                let mut scores: Map<str, i64> = Map.new()
+                for name in ["kian", "sara", "kian"] {
+                    scores.set(name, scores.get_or(name, 0) + 1)
+                }
+                println(scores.get_or("kian", 0))
+                println(scores.len())
+                println(scores.values().sum())
+                println(scores.remove("sara"))
+                println(scores.has("sara"))
+            }
+        """).stdout
+        self.assertEqual(out, "2\n2\n3\ntrue\nfalse\n")
+
+    def test_interpolation_and_destructuring(self):
+        out = run("""
+            pub fn main() {
+                let name = "Kian"
+                println("Salam {name}, {20 + 22}!")
+                let (a, b) = (17 / 5, 17 % 5)
+                println("{a} {b}")
+            }
+        """).stdout
+        self.assertEqual(out, "Salam Kian, 42!\n3 2\n")
+
+    def test_array_predicates(self):
+        out = run("""
+            pub fn main() {
+                let xs = [1, 2, 3, 4]
+                println(xs.any(|x: i64| x > 3))
+                println(xs.all(|x: i64| x > 0))
+                println(xs.count(|x: i64| x % 2 == 0))
+                println(xs.sum())
+            }
+        """).stdout
+        self.assertEqual(out, "true\ntrue\n2\n10\n")
+
+    def test_wasm_target(self):
+        import shutil
+        if not shutil.which("clang") or not shutil.which("node"):
+            self.skipTest("clang/node not available")
+        with tempfile.TemporaryDirectory() as tmp:
+            wasm = os.path.join(tmp, "program.wasm")
+            compile_to_executable(
+                'pub fn main() { println("wasm {6 * 7}") }',
+                wasm, "test.blood", target="wasm")
+            runner = os.path.join(os.path.dirname(__file__), "..",
+                                  "tools", "run-wasm.mjs")
+            result = subprocess.run(["node", runner, wasm],
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.stdout, "wasm 42\n")
+
+    def test_formatter_and_ast(self):
+        from bloodc.tools import ast_to_json, format_source
+        formatted = format_source("pub fn main() {\nprintln(1)\n}\n")
+        self.assertEqual(formatted, "pub fn main() {\n    println(1)\n}\n")
+        self.assertIn('"FnDecl"', ast_to_json("pub fn main() { }"))

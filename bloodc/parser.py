@@ -110,6 +110,7 @@ class Block(Node):
 @dataclass
 class Let(Node):
     name: str = ""
+    names: list = field(default_factory=list)
     type: object = None
     value: object = None
     mut: bool = False
@@ -588,6 +589,17 @@ class Parser:
         if self.check("let"):
             self.advance()
             mut = bool(self.match("mut"))
+            if self.match("("):
+                names = []
+                while not self.check(")"):
+                    names.append(self.expect("ident", "variable name").value)
+                    if not self.match(","):
+                        break
+                self.expect(")")
+                self.expect("=", "'=' in let binding")
+                value = self.parse_expr()
+                return self.node(Let, tok, name="", names=names, type=None,
+                                 value=value, mut=mut)
             name = self.expect("ident", "variable name").value
             vtype = None
             if self.match(":"):
@@ -747,6 +759,8 @@ class Parser:
         if self.check("int", "float", "str"):
             self.advance()
             kind = {"int": "int", "float": "float", "str": "str"}[tok.kind]
+            if kind == "str" and "{" in tok.value:
+                return self.interpolate(tok, tok.value)
             return self.node(Literal, tok, value=tok.value, kind=kind, suffix=tok.suffix)
         if self.check("true", "false"):
             self.advance()
@@ -826,6 +840,42 @@ class Parser:
                                  variant=variant, arg=arg)
             return self.node(Ident, tok, name=name)
         self.error(f"expected an expression, found {self.describe(tok)}")
+
+    def interpolate(self, tok, value):
+        parts = []
+        buf = ""
+        i = 0
+        while i < len(value):
+            if value.startswith("{{", i):
+                buf += "{"
+                i += 2
+            elif value.startswith("}}", i):
+                buf += "}"
+                i += 2
+            elif value[i] == "{":
+                end = value.find("}", i)
+                if end == -1:
+                    self.error("unterminated '{' in string interpolation", tok)
+                if buf:
+                    parts.append(self.node(Literal, tok, value=buf, kind="str"))
+                    buf = ""
+                inner = value[i + 1:end].strip()
+                sub = Parser(inner, self.filename)
+                expr = sub.parse_expr()
+                parts.append(self.node(
+                    Call, tok,
+                    func=self.node(Ident, tok, name="to_str"),
+                    args=[expr], mut_args=[False]))
+                i = end + 1
+            else:
+                buf += value[i]
+                i += 1
+        if buf or not parts:
+            parts.append(self.node(Literal, tok, value=buf, kind="str"))
+        result = parts[0]
+        for part in parts[1:]:
+            result = self.node(BinOp, tok, op="+", left=result, right=part)
+        return result
 
     def parse_closure(self):
         tok = self.cur

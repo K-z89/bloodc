@@ -44,6 +44,14 @@ def is_fn(t):
     return isinstance(t, tuple) and t[0] == "fn"
 
 
+def is_closure(t):
+    return isinstance(t, tuple) and t[0] == "closure"
+
+
+def is_map(t):
+    return isinstance(t, tuple) and t[0] == "map"
+
+
 def type_name(t):
     if is_array(t):
         return f"[{type_name(t[1])}]"
@@ -51,8 +59,10 @@ def type_name(t):
         return t[1]
     if is_tuple(t):
         return "(" + ", ".join(type_name(x) for x in t[1]) + ")"
-    if is_fn(t):
+    if is_fn(t) or is_closure(t):
         return "fn(" + ", ".join(type_name(x) for x in t[1]) + ") -> " + type_name(t[2])
+    if is_map(t):
+        return f"Map<{type_name(t[1])}, {type_name(t[2])}>" 
     return str(t)
 
 
@@ -65,9 +75,10 @@ class Var:
 
 
 class CodeGen:
-    def __init__(self, program, filename=None, test_mode=False):
+    def __init__(self, program, filename=None, test_mode=False, target="native"):
         self.program = program
         self.filename = filename
+        self.target = target
         self.test_mode = test_mode
         self.structs = {}
         self.enums = {}
@@ -81,12 +92,20 @@ class CodeGen:
         self.impls = {}
         self.instantiations = {}
         self.fn_types = set()
+        self.closure_types = set()
+        self.map_types = set()
         self.tuple_types = set()
         self.extra_bodies = []
         self.pending_bodies = []
         self.map_uses = set()
         self.filter_uses = set()
         self.fold_uses = set()
+        self.map_env_uses = set()
+        self.filter_env_uses = set()
+        self.fold_env_uses = set()
+        self.pred_env_uses = set()
+        self.pred_uses = set()
+        self.sum_uses = set()
         self.array_elems = {'str'}
         self.counter = 0
         self.scopes = []
@@ -174,6 +193,11 @@ class CodeGen:
                       self.substitute(tref.elem, subst, node) if tref.elem else "void")
             self.fn_types.add(result)
             return result
+        if tref.name == "Map" and len(tref.args) == 2:
+            result = ("map", self.substitute(tref.args[0], subst, node),
+                      self.substitute(tref.args[1], subst, node))
+            self.map_types.add(result)
+            return result
         if tref.name in self.generic_structs:
             args = tuple(self.substitute(a, subst, node) for a in tref.args)
             return self.instantiate_struct(tref.name, args, node)
@@ -227,7 +251,7 @@ class CodeGen:
         if tref.name == "slice" and is_array(actual):
             self.unify(tref.elem, actual[1], type_params, subst, node)
             return
-        if tref.name == "fn" and is_fn(actual):
+        if tref.name == "fn" and (is_fn(actual) or is_closure(actual)):
             for a, b in zip(tref.args, actual[1]):
                 self.unify(a, b, type_params, subst, node)
             if tref.elem is not None:
@@ -270,6 +294,11 @@ class CodeGen:
                       self.resolve_type(tref.elem, node) if tref.elem else "void")
             self.fn_types.add(result)
             return result
+        if name == "Map" and len(tref.args) == 2:
+            result = ("map", self.resolve_type(tref.args[0], node),
+                      self.resolve_type(tref.args[1], node))
+            self.map_types.add(result)
+            return result
         if name in self.generic_structs:
             args = tuple(self.resolve_type(a, node) for a in tref.args)
             return self.instantiate_struct(name, args, tref)
@@ -296,6 +325,15 @@ class CodeGen:
             self.fn_types.add(t)
             return "BloodFn_" + "_".join(
                 [self.type_suffix(x) for x in t[1]] + [self.type_suffix(t[2])])
+        if is_closure(t):
+            self.closure_types.add(t)
+            return "BloodClosure_" + "_".join(
+                [self.type_suffix(x) for x in t[1]] + [self.type_suffix(t[2])])
+        if is_map(t):
+            self.map_types.add(t)
+            self.array_elems.add(t[1])
+            self.array_elems.add(t[2])
+            return f"BloodMap_{self.type_suffix(t[1])}_{self.type_suffix(t[2])}" 
         return C_TYPES[t]
 
     def type_suffix(self, t):
@@ -308,6 +346,11 @@ class CodeGen:
         if is_fn(t):
             return "fn_" + "_".join(
                 [self.type_suffix(x) for x in t[1]] + [self.type_suffix(t[2])])
+        if is_closure(t):
+            return "closure_" + "_".join(
+                [self.type_suffix(x) for x in t[1]] + [self.type_suffix(t[2])])
+        if is_map(t):
+            return f"map_{self.type_suffix(t[1])}_{self.type_suffix(t[2])}" 
         return t
 
     def generate(self):
@@ -340,6 +383,14 @@ class CodeGen:
         return "\n\n".join(p for p in parts if p) + "\n"
 
     def prelude(self):
+        if self.target == "wasm":
+            from .wasm_shim import WASM_SHIM
+            helpers = self.prelude_native()
+            marker = "#include <time.h>\n"
+            return WASM_SHIM + helpers.split(marker, 1)[1]
+        return self.prelude_native()
+
+    def prelude_native(self):
         return """#define _POSIX_C_SOURCE 200809L
 #include <stdbool.h>
 #include <stdint.h>
@@ -398,6 +449,27 @@ static const char* blood_str_trim(const char* s) {
     out[len] = '\\0';
     return out;
 }
+static uint64_t blood_hash_str(const char* s) {
+    uint64_t h = 1469598103934665603ULL;
+    while (*s) { h ^= (uint64_t)(unsigned char)*s++; h *= 1099511628211ULL; }
+    return h;
+}
+static uint64_t blood_hash_i64(int64_t value) {
+    uint64_t x = (uint64_t)value + 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+static const char* blood_to_str_i64(int64_t value) {
+    char* buf = (char*)malloc(32);
+    snprintf(buf, 32, "%lld", (long long)value);
+    return buf;
+}
+static const char* blood_to_str_f64(double value) {
+    char* buf = (char*)malloc(64);
+    snprintf(buf, 64, "%g", value);
+    return buf;
+}
 static bool blood_str_starts_with(const char* s, const char* prefix) {
     return strncmp(s, prefix, strlen(prefix)) == 0;
 }
@@ -427,6 +499,20 @@ static void blood_assert_fail(const char* file, int line) {
         for t in sorted(self.fn_types, key=lambda x: len(str(x))):
             params = ", ".join(self.c_type(x) for x in t[1]) or "void"
             out.append(f"typedef {self.c_type(t[2])} (*{self.c_type(t)})({params});")
+        for t in sorted(self.closure_types, key=lambda x: len(str(x))):
+            params = ", ".join(["void*"] + [self.c_type(x) for x in t[1]])
+            out.append(
+                f"typedef struct {{ {self.c_type(t[2])} (*fn)({params}); "
+                f"void* env; }} {self.c_type(t)};")
+        for t in sorted(self.map_types, key=lambda x: len(str(x))):
+            ks, vs = self.type_suffix(t[1]), self.type_suffix(t[2])
+            out.append(
+                f"typedef struct {{ {self.c_type(t[1])} key; "
+                f"{self.c_type(t[2])} value; bool used; }} "
+                f"BloodMapEntry_{ks}_{vs};")
+            out.append(
+                f"typedef struct {{ BloodMapEntry_{ks}_{vs}* entries; "
+                f"int64_t len; int64_t cap; }} {self.c_type(t)};")
         return "\n".join(out)
 
     def gen_stdlib_helpers(self):
@@ -523,6 +609,153 @@ static void blood_sort_{suffix}(BloodArray_{suffix}* arr) {{
     for (int64_t i = 0; i < arr.len; i++) acc = f(acc, arr.data[i]);
     return acc;
 }}""")
+        for elem, ret in sorted(self.map_env_uses, key=lambda x: str(x)):
+            es, rs = self.type_suffix(elem), self.type_suffix(ret)
+            cl = ("closure", (elem,), ret)
+            out.append(f"""static BloodArray_{rs} blood_map_env_{es}_{rs}(BloodArray_{es} arr, {self.c_type(cl)} f) {{
+    BloodArray_{rs} out;
+    out.len = arr.len;
+    out.data = ({self.c_type(ret)}*)malloc(sizeof({self.c_type(ret)}) * (size_t)(arr.len > 0 ? arr.len : 1));
+    for (int64_t i = 0; i < arr.len; i++) out.data[i] = f.fn(f.env, arr.data[i]);
+    return out;
+}}""")
+        for elem in sorted(self.filter_env_uses, key=lambda x: str(x)):
+            es = self.type_suffix(elem)
+            cl = ("closure", (elem,), "bool")
+            out.append(f"""static BloodArray_{es} blood_filter_env_{es}(BloodArray_{es} arr, {self.c_type(cl)} f) {{
+    BloodArray_{es} out;
+    out.len = 0;
+    out.data = ({self.c_type(elem)}*)malloc(sizeof({self.c_type(elem)}) * (size_t)(arr.len > 0 ? arr.len : 1));
+    for (int64_t i = 0; i < arr.len; i++) if (f.fn(f.env, arr.data[i])) out.data[out.len++] = arr.data[i];
+    return out;
+}}""")
+        for elem, acc in sorted(self.fold_env_uses, key=lambda x: str(x)):
+            es, acs = self.type_suffix(elem), self.type_suffix(acc)
+            cl = ("closure", (acc, elem), acc)
+            out.append(f"""static {self.c_type(acc)} blood_fold_env_{es}_{acs}(BloodArray_{es} arr, {self.c_type(acc)} init, {self.c_type(cl)} f) {{
+    {self.c_type(acc)} acc = init;
+    for (int64_t i = 0; i < arr.len; i++) acc = f.fn(f.env, acc, arr.data[i]);
+    return acc;
+}}""")
+        for elem in sorted(self.pred_uses, key=lambda x: str(x)):
+            es = self.type_suffix(elem)
+            fn_t = ("fn", (elem,), "bool")
+            out.append(f"""static bool blood_any_{es}(BloodArray_{es} arr, {self.c_type(fn_t)} f) {{
+    for (int64_t i = 0; i < arr.len; i++) if (f(arr.data[i])) return true;
+    return false;
+}}
+static bool blood_all_{es}(BloodArray_{es} arr, {self.c_type(fn_t)} f) {{
+    for (int64_t i = 0; i < arr.len; i++) if (!f(arr.data[i])) return false;
+    return true;
+}}
+static int64_t blood_count_{es}(BloodArray_{es} arr, {self.c_type(fn_t)} f) {{
+    int64_t n = 0;
+    for (int64_t i = 0; i < arr.len; i++) if (f(arr.data[i])) n++;
+    return n;
+}}""")
+        for elem in sorted(self.pred_env_uses, key=lambda x: str(x)):
+            es = self.type_suffix(elem)
+            cl = ("closure", (elem,), "bool")
+            out.append(f"""static bool blood_any_env_{es}(BloodArray_{es} arr, {self.c_type(cl)} f) {{
+    for (int64_t i = 0; i < arr.len; i++) if (f.fn(f.env, arr.data[i])) return true;
+    return false;
+}}
+static bool blood_all_env_{es}(BloodArray_{es} arr, {self.c_type(cl)} f) {{
+    for (int64_t i = 0; i < arr.len; i++) if (!f.fn(f.env, arr.data[i])) return false;
+    return true;
+}}
+static int64_t blood_count_env_{es}(BloodArray_{es} arr, {self.c_type(cl)} f) {{
+    int64_t n = 0;
+    for (int64_t i = 0; i < arr.len; i++) if (f.fn(f.env, arr.data[i])) n++;
+    return n;
+}}""")
+        for elem in sorted(self.sum_uses, key=lambda x: str(x)):
+            es = self.type_suffix(elem)
+            out.append(f"""static {self.c_type(elem)} blood_sum_{es}(BloodArray_{es} arr) {{
+    {self.c_type(elem)} total = 0;
+    for (int64_t i = 0; i < arr.len; i++) total += arr.data[i];
+    return total;
+}}""")
+        for t in sorted(self.map_types, key=lambda x: str(x)):
+            key_t, val_t = t[1], t[2]
+            ks, vs = self.type_suffix(key_t), self.type_suffix(val_t)
+            name = f"{ks}_{vs}"
+            if key_t == "str":
+                hash_expr = "blood_hash_str(key)"
+                eq_expr = "strcmp(m->entries[i].key, key) == 0"
+            else:
+                hash_expr = "blood_hash_i64((int64_t)key)"
+                eq_expr = "m->entries[i].key == key"
+            self.array_elems.add(key_t)
+            self.array_elems.add(val_t)
+            out.append(f"""static {self.c_type(t)} blood_map_new_{name}(void) {{
+    {self.c_type(t)} m;
+    m.cap = 16;
+    m.len = 0;
+    m.entries = (BloodMapEntry_{name}*)calloc((size_t)m.cap, sizeof(BloodMapEntry_{name}));
+    return m;
+}}
+static int64_t blood_map_slot_{name}({self.c_type(t)}* m, {self.c_type(key_t)} key) {{
+    int64_t mask = m->cap - 1;
+    int64_t i = (int64_t)({hash_expr} & (uint64_t)mask);
+    while (m->entries[i].used && !({eq_expr})) i = (i + 1) & mask;
+    return i;
+}}
+static void blood_map_grow_{name}({self.c_type(t)}* m) {{
+    BloodMapEntry_{name}* old = m->entries;
+    int64_t old_cap = m->cap;
+    m->cap *= 2;
+    m->entries = (BloodMapEntry_{name}*)calloc((size_t)m->cap, sizeof(BloodMapEntry_{name}));
+    m->len = 0;
+    for (int64_t j = 0; j < old_cap; j++) if (old[j].used) {{
+        int64_t i = blood_map_slot_{name}(m, old[j].key);
+        m->entries[i] = old[j];
+        m->len++;
+    }}
+    free(old);
+}}
+static void blood_map_set_{name}({self.c_type(t)}* m, {self.c_type(key_t)} key, {self.c_type(val_t)} value) {{
+    if ((m->len + 1) * 10 > m->cap * 7) blood_map_grow_{name}(m);
+    int64_t i = blood_map_slot_{name}(m, key);
+    if (!m->entries[i].used) {{ m->entries[i].used = true; m->entries[i].key = key; m->len++; }}
+    m->entries[i].value = value;
+}}
+static bool blood_map_has_{name}({self.c_type(t)}* m, {self.c_type(key_t)} key) {{
+    return m->entries[blood_map_slot_{name}(m, key)].used;
+}}
+static {self.c_type(val_t)} blood_map_get_or_{name}({self.c_type(t)}* m, {self.c_type(key_t)} key, {self.c_type(val_t)} fallback) {{
+    int64_t i = blood_map_slot_{name}(m, key);
+    return m->entries[i].used ? m->entries[i].value : fallback;
+}}
+static bool blood_map_remove_{name}({self.c_type(t)}* m, {self.c_type(key_t)} key) {{
+    int64_t i = blood_map_slot_{name}(m, key);
+    if (!m->entries[i].used) return false;
+    BloodMapEntry_{name}* old = m->entries;
+    int64_t old_cap = m->cap;
+    m->entries = (BloodMapEntry_{name}*)calloc((size_t)m->cap, sizeof(BloodMapEntry_{name}));
+    m->len = 0;
+    for (int64_t j = 0; j < old_cap; j++) if (old[j].used && j != i) {{
+        int64_t slot = blood_map_slot_{name}(m, old[j].key);
+        m->entries[slot] = old[j];
+        m->len++;
+    }}
+    free(old);
+    return true;
+}}
+static BloodArray_{ks} blood_map_keys_{name}({self.c_type(t)}* m) {{
+    BloodArray_{ks} out;
+    out.len = 0;
+    out.data = ({self.c_type(key_t)}*)malloc(sizeof({self.c_type(key_t)}) * (size_t)(m->len > 0 ? m->len : 1));
+    for (int64_t i = 0; i < m->cap; i++) if (m->entries[i].used) out.data[out.len++] = m->entries[i].key;
+    return out;
+}}
+static BloodArray_{vs} blood_map_values_{name}({self.c_type(t)}* m) {{
+    BloodArray_{vs} out;
+    out.len = 0;
+    out.data = ({self.c_type(val_t)}*)malloc(sizeof({self.c_type(val_t)}) * (size_t)(m->len > 0 ? m->len : 1));
+    for (int64_t i = 0; i < m->cap; i++) if (m->entries[i].used) out.data[out.len++] = m->entries[i].value;
+    return out;
+}}""")
         return "\n\n".join(out)
 
     def gen_type_decls(self):
@@ -616,7 +849,8 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
 
     def fn_signature(self, decl, is_main=False):
         if is_main:
-            return "int main(int argc, char** argv)"
+            prefix = '__attribute__((export_name("main"))) ' if self.target == "wasm" else ""
+            return prefix + "int main(int argc, char** argv)"
         params = []
         for pname, ptype, mut in decl.resolved_params:
             c = self.c_type(ptype)
@@ -642,7 +876,7 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
         return "\n".join(out)
 
     def gen_test_main(self):
-        lines = ["int main(int argc, char** argv) {", "    blood_argc = argc; blood_argv = argv;"]
+        lines = [("__attribute__((export_name(\"main\"))) " if self.target == "wasm" else "") + "int main(int argc, char** argv) {", "    blood_argc = argc; blood_argv = argv;"]
         for decl in self.tests:
             self.scopes = [{}]
             self.current_ret = "void"
@@ -791,7 +1025,7 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
                 return None
             ops = {
                 "+": lambda: a + b, "-": lambda: a - b, "*": lambda: a * b,
-                "/": lambda: a / b if b else None, "%": lambda: a % b if b else None,
+                "/": lambda: (a // b if isinstance(a, int) and isinstance(b, int) else a / b) if b else None, "%": lambda: a % b if b else None,
                 "==": lambda: a == b, "!=": lambda: a != b,
                 "<": lambda: a < b, ">": lambda: a > b,
                 "<=": lambda: a <= b, ">=": lambda: a >= b,
@@ -803,6 +1037,18 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
 
     def gen_stmt(self, stmt, lines):
         if isinstance(stmt, ast.Let):
+            if stmt.names:
+                code, typ = self.gen_expr(stmt.value)
+                if not is_tuple(typ) or len(typ[1]) != len(stmt.names):
+                    self.error("destructuring needs a tuple with "
+                               f"{len(stmt.names)} element(s)", stmt)
+                tmp = self.fresh("destructure")
+                lines.append(f"{self.c_type(typ)} {tmp} = {code};")
+                for i, name in enumerate(stmt.names):
+                    c_name = self.fresh(name)
+                    lines.append(f"{self.c_type(typ[1][i])} {c_name} = {tmp}._{i};")
+                    self.declare(name, Var(c_name, typ[1][i], stmt.mut), stmt)
+                return
             declared = self.resolve_type(stmt.type, stmt) if stmt.type else None
             self.check_refinement(self.alias_of(stmt.type), stmt.value)
             c_name = self.fresh(stmt.name if stmt.name != "_" else "tmp")
@@ -1198,6 +1444,11 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
                 self.error(f"'{expr.op}' needs a numeric operand", expr)
             return f"({expr.op}{code})", typ
         if isinstance(expr, ast.Call):
+            if isinstance(expr.func, ast.FieldAccess) and \
+                    self.dotted_name(expr.func) == "Map.new" and is_map(expected):
+                ks = self.type_suffix(expected[1])
+                vs = self.type_suffix(expected[2])
+                return f"blood_map_new_{ks}_{vs}()", expected
             return self.gen_call(expr, expected)
         if isinstance(expr, ast.FieldAccess):
             return self.gen_field(expr)
@@ -1450,21 +1701,64 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
             return ".".join(reversed(parts))
         return None
 
+    def free_variables(self, node):
+        import dataclasses
+        used = []
+        declared = set()
+        def walk(n):
+            if isinstance(n, ast.Ident):
+                if n.name not in used:
+                    used.append(n.name)
+                return
+            if isinstance(n, ast.Let):
+                declared.add(n.name)
+            if isinstance(n, ast.Param):
+                declared.add(n.name)
+            if isinstance(n, ast.For):
+                declared.add(n.var)
+            if isinstance(n, ast.Pattern) and n.kind == "bind":
+                declared.add(n.value)
+            if dataclasses.is_dataclass(n):
+                for f in dataclasses.fields(n):
+                    walk(getattr(n, f.name))
+            elif isinstance(n, (list, tuple)):
+                for item in n:
+                    walk(item)
+        walk(node)
+        return [name for name in used if name not in declared]
+
     def gen_closure(self, expr, expected):
+        expected_params = expected[1] if is_fn(expected) or is_closure(expected) else []
         param_types = []
         for i, param in enumerate(expr.params):
             if param.type is not None:
                 param_types.append(self.resolve_type(param.type, param))
-            elif is_fn(expected) and i < len(expected[1]):
-                param_types.append(expected[1][i])
+            elif i < len(expected_params):
+                param_types.append(expected_params[i])
             else:
                 self.error("closure parameter needs a type annotation", param)
         ret = self.resolve_type(expr.ret, expr) if expr.ret else \
-            (expected[2] if is_fn(expected) else None)
+            (expected[2] if is_fn(expected) or is_closure(expected) else None)
+        captures = []
+        for name in self.free_variables(expr.body):
+            var = self.lookup(name)
+            if var is not None:
+                captures.append((name, var))
+        if captures and is_fn(expected):
+            self.error("a capturing closure cannot be used as a plain fn; "
+                       "remove the fn type annotation", expr)
         saved_scopes, saved_ret = self.scopes, self.current_ret
         saved_loop = self.loop_depth
         self.scopes = [{}]
         name = self.fresh("closure")
+        env_name = f"BloodEnv_{name}"
+        for cap_name, var in captures:
+            if var.mut:
+                self.declare(cap_name, Var(f"env->{cap_name}", var.type,
+                                           True, is_ptr=True), expr)
+            else:
+                self.declare(cap_name, Var(f"env->{cap_name}", var.type,
+                                           False), expr)
         for param, ptype in zip(expr.params, param_types):
             self.declare(param.name, Var(f"blood_p_{param.name}", ptype, False), param)
         lines = []
@@ -1481,22 +1775,77 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
                 ret = typ
             lines.append(f"return {self.cast(code, typ, ret)};")
         self.scopes, self.current_ret, self.loop_depth = saved_scopes, saved_ret, saved_loop
-        fn_type = ("fn", tuple(param_types), ret or "void")
-        self.fn_types.add(fn_type)
+        ret = ret or "void"
+        closure_type = ("closure", tuple(param_types), ret)
+        self.closure_types.add(closure_type)
+        env_fields = []
+        for cap_name, var in captures:
+            if var.mut:
+                env_fields.append(f"{self.c_type(var.type)}* {cap_name};")
+            else:
+                env_fields.append(f"{self.c_type(var.type)} {cap_name};")
+        if not env_fields:
+            env_fields.append("int _unused;")
+        self.extra_bodies.append(
+            f"typedef struct {{ {' '.join(env_fields)} }} {env_name};")
         params = ", ".join(
-            f"{self.c_type(t)} blood_p_{param.name}"
-            for param, t in zip(expr.params, param_types)) or "void"
+            ["void* env_raw"] +
+            [f"{self.c_type(t)} blood_p_{param.name}"
+             for param, t in zip(expr.params, param_types)])
         indented = "\n".join("    " + line if line else line
                              for line in "\n".join(lines).split("\n"))
         self.extra_bodies.append(
-            f"static {self.c_type(fn_type[2])} {name}({params}) {{\n{indented}\n}}")
-        return name, fn_type
+            f"static {self.c_type(ret)} {name}({params}) {{\n"
+            f"    {env_name}* env = ({env_name}*)env_raw; (void)env;\n"
+            f"{indented}\n}}")
+        if is_fn(expected):
+            plain = self.fresh("fn")
+            plain_params = ", ".join(
+                f"{self.c_type(t)} blood_p_{param.name}"
+                for param, t in zip(expr.params, param_types)) or "void"
+            call_args = ", ".join(
+                ["NULL"] + [f"blood_p_{param.name}" for param in expr.params])
+            self.extra_bodies.append(
+                f"static {self.c_type(ret)} {plain}({plain_params}) "
+                f"{{ return {name}({call_args}); }}")
+            fn_type = ("fn", tuple(param_types), ret)
+            self.fn_types.add(fn_type)
+            return plain, fn_type
+        if captures:
+            maker = self.fresh("make_closure")
+            maker_params = []
+            assignments = []
+            for cap_name, var in captures:
+                if var.mut:
+                    maker_params.append(f"{self.c_type(var.type)}* {cap_name}")
+                else:
+                    maker_params.append(f"{self.c_type(var.type)} {cap_name}")
+                assignments.append(f"env->{cap_name} = {cap_name};")
+            self.extra_bodies.append(
+                f"static {self.c_type(closure_type)} {maker}"
+                f"({', '.join(maker_params)}) {{\n"
+                f"    {env_name}* env = ({env_name}*)malloc(sizeof({env_name}));\n"
+                + "\n".join("    " + a for a in assignments) + "\n"
+                f"    {self.c_type(closure_type)} out; out.fn = {name}; "
+                f"out.env = env; return out;\n}}")
+            call_args = []
+            for cap_name, var in captures:
+                if var.mut:
+                    call_args.append(var.c_name if var.is_ptr else f"&{var.c_name}")
+                else:
+                    call_args.append(f"(*{var.c_name})" if var.is_ptr else var.c_name)
+            return f"{maker}({', '.join(call_args)})", closure_type
+        return (f"({self.c_type(closure_type)}){{.fn = {name}, .env = NULL}}",
+                closure_type)
 
     def instantiate_generic_fn(self, name, arg_types, node):
         template = self.generic_fns[name]
         subst = {}
+        closure_params = {}
         for param, actual in zip(template.params, arg_types):
             self.unify(param.type, actual, template.type_params, subst, node)
+            if param.type is not None and param.type.name == "fn" and is_closure(actual):
+                closure_params[param.name] = actual
         missing = [tp for tp in template.type_params if tp not in subst]
         if missing:
             self.error(f"cannot infer type parameter(s) {missing} for {name}",
@@ -1509,6 +1858,9 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
             decl.resolved_params = [
                 (param.name, self.substitute(param.type, subst, node), param.mut)
                 for param in template.params]
+            for i, (pname, ptype, pmut) in enumerate(decl.resolved_params):
+                if pname in closure_params:
+                    decl.resolved_params[i] = (pname, closure_params[pname], pmut)
             decl.resolved_ret = self.substitute(template.ret, subst, node) \
                 if template.ret else "void"
             self.functions[mangled] = decl
@@ -1556,13 +1908,18 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
             code, typ = self.gen_expr(func.obj)
             if typ == "str":
                 return f"(int64_t)strlen({code})", "i64"
-            if is_array(typ):
+            if is_array(typ) or is_map(typ):
                 return f"{code}.len", "i64"
             self.error(f"len() is not available on {type_name(typ)}", expr)
         dotted = self.dotted_name(func)
+        if dotted == "Map.new":
+            self.error("Map.new() needs a type annotation, e.g. "
+                       "let m: Map<str, i64> = Map.new()", expr)
         if dotted in ("std.println", "std.print", "io.println", "io.print"):
             return self.gen_print(expr, newline=dotted.endswith("println"))
         obj_code, obj_type = self.gen_expr(func.obj)
+        if is_map(obj_type):
+            return self.gen_map_method(expr, obj_code, obj_type, method)
         if obj_type == "str":
             return self.gen_str_method(expr, obj_code, method)
         if is_array(obj_type):
@@ -1621,6 +1978,13 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
                     resolved.append((param.name,
                                      self.substitute(param.type, subst, expr),
                                      param.mut))
+            for i, param in enumerate(method_decl.params):
+                if param.type is not None and param.type.name == "fn":
+                    arg_index = i - 1
+                    if 0 <= arg_index < len(arg_values) and \
+                            is_closure(arg_values[arg_index][2]):
+                        resolved[i] = (resolved[i][0],
+                                       arg_values[arg_index][2], resolved[i][2])
             decl.resolved_params = resolved
             decl.resolved_ret = self.substitute(method_decl.ret, subst, expr) \
                 if method_decl.ret else "void"
@@ -1645,6 +2009,43 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
             self.check_assignable(ptype, typ, arg)
             codes.append(self.cast(code, typ, ptype))
         return f"blood_fn_{mangled}({', '.join(codes)})", decl.resolved_ret
+
+    def gen_map_method(self, expr, obj_code, obj_type, method):
+        key_t, val_t = obj_type[1], obj_type[2]
+        name = f"{self.type_suffix(key_t)}_{self.type_suffix(val_t)}"
+        receiver = expr.func.obj
+        def mut_receiver():
+            if not isinstance(receiver, ast.Ident):
+                self.error(f".{method}() needs a variable receiver", expr)
+            var = self.lookup(receiver.name)
+            if var is None or not var.mut:
+                self.error(f"'{receiver.name}' must be declared 'let mut' "
+                           f"for .{method}()", expr)
+            return var.c_name if var.is_ptr else f"&{var.c_name}"
+        def arg(index, expected):
+            code, typ = self.gen_expr(expr.args[index], expected=expected)
+            self.check_assignable(expected, typ, expr.args[index])
+            return self.cast(code, typ, expected)
+        if method == "set" and len(expr.args) == 2:
+            return (f"blood_map_set_{name}({mut_receiver()}, "
+                    f"{arg(0, key_t)}, {arg(1, val_t)})", "void")
+        if method == "get_or" and len(expr.args) == 2:
+            return (f"blood_map_get_or_{name}({mut_receiver()}, "
+                    f"{arg(0, key_t)}, {arg(1, val_t)})", val_t)
+        if method == "has" and len(expr.args) == 1:
+            return f"blood_map_has_{name}({mut_receiver()}, {arg(0, key_t)})", "bool"
+        if method == "remove" and len(expr.args) == 1:
+            return (f"blood_map_remove_{name}({mut_receiver()}, "
+                    f"{arg(0, key_t)})", "bool")
+        if method == "keys" and not expr.args:
+            self.array_elems.add(key_t)
+            return f"blood_map_keys_{name}({mut_receiver()})", ("array", key_t)
+        if method == "values" and not expr.args:
+            self.array_elems.add(val_t)
+            return f"blood_map_values_{name}({mut_receiver()})", ("array", val_t)
+        if method == "len" and not expr.args:
+            return f"{obj_code}.len", "i64"
+        self.error(f"unsupported Map method '.{method}()'", expr)
 
     def gen_str_method(self, expr, obj_code, method):
         def arg_str(index=0):
@@ -1704,24 +2105,50 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
             return f"blood_sort_{suffix}({mut_receiver()})", "void"
         if method == "map" and len(expr.args) == 1:
             code, typ = self.gen_expr(expr.args[0])
-            if not is_fn(typ) or len(typ[1]) != 1:
+            if not (is_fn(typ) or is_closure(typ)) or len(typ[1]) != 1:
                 self.error("map() needs a one-argument function", expr)
             self.check_assignable(elem, typ[1][0], expr.args[0])
-            self.map_uses.add((elem, typ[2]))
             self.array_elems.add(typ[2])
+            if is_closure(typ):
+                self.map_env_uses.add((elem, typ[2]))
+                return (f"blood_map_env_{suffix}_{self.type_suffix(typ[2])}"
+                        f"({obj_code}, {code})", ("array", typ[2]))
+            self.map_uses.add((elem, typ[2]))
             return (f"blood_map_{suffix}_{self.type_suffix(typ[2])}"
                     f"({obj_code}, {code})", ("array", typ[2]))
         if method == "filter" and len(expr.args) == 1:
             code, typ = self.gen_expr(expr.args[0])
-            if not is_fn(typ) or typ[2] != "bool":
+            if not (is_fn(typ) or is_closure(typ)) or typ[2] != "bool":
                 self.error("filter() needs a function returning bool", expr)
+            if is_closure(typ):
+                self.filter_env_uses.add(elem)
+                return f"blood_filter_env_{suffix}({obj_code}, {code})", obj_type
             self.filter_uses.add(elem)
             return f"blood_filter_{suffix}({obj_code}, {code})", obj_type
+        if method in ("any", "all", "count") and len(expr.args) == 1:
+            code, typ = self.gen_expr(expr.args[0])
+            if not (is_fn(typ) or is_closure(typ)) or typ[2] != "bool":
+                self.error(f"{method}() needs a function returning bool", expr)
+            result_type = "i64" if method == "count" else "bool"
+            if is_closure(typ):
+                self.pred_env_uses.add(elem)
+                return f"blood_{method}_env_{suffix}({obj_code}, {code})", result_type
+            self.pred_uses.add(elem)
+            return f"blood_{method}_{suffix}({obj_code}, {code})", result_type
+        if method == "sum" and not expr.args:
+            if not is_num(elem):
+                self.error("sum() needs numeric elements", expr)
+            self.sum_uses.add(elem)
+            return f"blood_sum_{suffix}({obj_code})", elem
         if method == "fold" and len(expr.args) == 2:
             init_code, acc_type = self.gen_expr(expr.args[0])
             code, typ = self.gen_expr(expr.args[1])
-            if not is_fn(typ) or len(typ[1]) != 2:
+            if not (is_fn(typ) or is_closure(typ)) or len(typ[1]) != 2:
                 self.error("fold() needs a two-argument function", expr)
+            if is_closure(typ):
+                self.fold_env_uses.add((elem, acc_type))
+                return (f"blood_fold_env_{suffix}_{self.type_suffix(acc_type)}"
+                        f"({obj_code}, {init_code}, {code})", acc_type)
             self.fold_uses.add((elem, acc_type))
             return (f"blood_fold_{suffix}_{self.type_suffix(acc_type)}"
                     f"({obj_code}, {init_code}, {code})", acc_type)
@@ -1757,6 +2184,17 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
             b_code, b_type = self.gen_expr(expr.args[1], expected=a_type)
             op = "<" if name == "min" else ">"
             return f"(({a_code}) {op} ({b_code}) ? ({a_code}) : ({b_code}))", a_type
+        if name == "to_str" and len(expr.args) == 1:
+            code, typ = self.gen_expr(expr.args[0])
+            if typ == "str":
+                return code, "str"
+            if typ == "bool":
+                return f"({code} ? \"true\" : \"false\")", "str"
+            if typ in FLOAT_TYPES:
+                return f"blood_to_str_f64({code})", "str"
+            if is_num(typ):
+                return f"blood_to_str_i64({code})", "str"
+            self.error(f"to_str() is not available for {type_name(typ)}", expr)
         if name == "read_file":
             return f"blood_read_file({args_of(['str'])[0]})", "str"
         if name == "write_file":
@@ -1796,6 +2234,18 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
             if name in ("println", "print"):
                 return self.gen_print(expr, newline=name == "println")
             var = self.lookup(name)
+            if var is not None and is_closure(var.type):
+                if len(expr.args) != len(var.type[1]):
+                    self.error(f"{name} takes {len(var.type[1])} argument(s), "
+                               f"got {len(expr.args)}", expr)
+                codes = []
+                for arg, ptype in zip(expr.args, var.type[1]):
+                    code, typ = self.gen_expr(arg, expected=ptype)
+                    self.check_assignable(ptype, typ, arg)
+                    codes.append(self.cast(code, typ, ptype))
+                return (f"{var.c_name}.fn({var.c_name}.env"
+                        f"{', ' + ', '.join(codes) if codes else ''})",
+                        var.type[2])
             if var is not None and is_fn(var.type):
                 if len(expr.args) != len(var.type[1]):
                     self.error(f"{name} takes {len(var.type[1])} argument(s), "
@@ -1828,6 +2278,15 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
                 self.error(f"undefined function '{name}'", func)
             return self.call_function(self.functions[name], expr)
         code, typ = self.gen_expr(func)
+        if is_closure(typ):
+            codes = []
+            for arg, ptype in zip(expr.args, typ[1]):
+                arg_code, arg_type = self.gen_expr(arg, expected=ptype)
+                self.check_assignable(ptype, arg_type, arg)
+                codes.append(self.cast(arg_code, arg_type, ptype))
+            tmp = self.fresh("closure_call")
+            return (f"({code}).fn(({code}).env"
+                    f"{', ' + ', '.join(codes) if codes else ''})", typ[2])
         if is_fn(typ):
             codes = []
             for arg, ptype in zip(expr.args, typ[1]):
@@ -1856,5 +2315,5 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
         self.error(f"cannot print a value of type {type_name(typ)}", expr)
 
 
-def generate(program, filename=None, test_mode=False):
-    return CodeGen(program, filename, test_mode).generate()
+def generate(program, filename=None, test_mode=False, target="native"):
+    return CodeGen(program, filename, test_mode, target).generate()

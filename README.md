@@ -31,6 +31,11 @@ bloodc examples/vault.blood --test     # run the file's test blocks
 bloodc examples/arrays.blood --check    # type-check only
 bloodc examples/hello.blood --emit-c hello.c -o hello
 bloodc examples/modules/main.blood -o app && ./app   # multi-file imports
+bloodc examples/showcase.blood --target wasm -o showcase.wasm
+node tools/run-wasm.mjs showcase.wasm                 # run in WebAssembly
+bloodc repl                                           # interactive REPL
+bloodc examples/hello.blood --fmt                     # format in place
+bloodc examples/hello.blood --emit-ast                # AST as JSON
 ```
 
 ## Example
@@ -106,8 +111,18 @@ under `examples/modules/`, and the vault above.
   `Result<T, E>`
 - **Methods** — `impl` blocks with `self` / `mut self`, including generic
   methods like `box.map(|x: i64| x + 1)`
-- **Closures** — `|x: i64| x * 2`, function types `fn(i64) -> i64`, and
-  higher-order array operations `map` / `filter` / `fold`
+- **Closures** — `|x: i64| x * 2` with capture of surrounding variables
+  (mutable captures write through), function types `fn(i64) -> i64`, and
+  higher-order array operations `map` / `filter` / `fold` / `any` / `all` /
+  `count` / `sum`
+- **Hash maps** — `Map<str, i64>` with `Map.new()`, `set`, `get_or`, `has`,
+  `remove`, `keys`, `values`, `len` (open addressing, grows automatically)
+- **String interpolation** — `"Salam {name}, {age + 1}!"`, plus `to_str()`
+- **Destructuring** — `let (quotient, remainder) = (17 / 5, 17 % 5)`
+- **WebAssembly** — `--target wasm` (needs clang) produces a `.wasm` module
+  with a tiny built-in runtime; run it with `tools/run-wasm.mjs` or any host
+  that provides `env.blood_write`
+- **Tooling** — interactive `bloodc repl`, `--fmt` formatter, `--emit-ast`
 - **Error propagation** — `let n = parse_positive(s)?` unwraps `Result` /
   `Option` and returns the error early
 - **Tuples** — `(i64, str)` types, `(1, "two")` literals, `pair.0` access
@@ -126,9 +141,10 @@ under `examples/modules/`, and the vault above.
 
 ## Not yet supported
 
-Capturing closures, the full standard library (UI, HTTP, SQL, …), effect
-checking for `needs`/`fails`, ownership/borrow checking, model checking,
-property-based testing, WebAssembly output, and incremental compilation.
+The full standard library (UI, HTTP, SQL, …), effect checking for
+`needs`/`fails`, ownership/borrow checking, model checking, property-based
+testing, and incremental compilation. In WebAssembly, file and stdin access
+are stubbed out.
 These are the roadmap, roughly in that order.
 
 ## How it works
@@ -152,7 +168,7 @@ native executable
 python3 -m unittest discover -s tests -v
 ```
 
-33 tests cover the lexer, parser, code generation (by compiling and running
+39 tests cover the lexer, parser, code generation (by compiling and running
 programs), and error diagnostics. Requires Python 3.10+ and a C compiler.
 
 ## License
