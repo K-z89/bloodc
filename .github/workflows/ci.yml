@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Compile and run examples
+        run: |
+          for f in examples/*.blood; do
+            echo "== $f"
+            python3 -m bloodc "$f" -o /tmp/example
+            /tmp/example > /dev/null
+            python3 -m bloodc "$f" --test
+          done
+          python3 -m bloodc examples/modules/main.blood -o /tmp/example
+          /tmp/example
