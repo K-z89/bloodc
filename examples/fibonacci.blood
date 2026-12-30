@@ -1,0 +1,21 @@
+fn fib(n: i64) -> i64 {
+    if n < 2 {
+        n
+    } else {
+        fib(n - 1) + fib(n - 2)
+    }
+}
+
+pub fn main() {
+    for i in 0..15 {
+        print(fib(i))
+        print(" ")
+    }
+    println("")
+}
+
+test "fibonacci values" {
+    assert fib(0) == 0
+    assert fib(1) == 1
+    assert fib(10) == 55
+}

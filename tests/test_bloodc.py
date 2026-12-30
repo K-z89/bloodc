@@ -1,0 +1,233 @@
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from bloodc import BloodError, compile_to_c, compile_to_executable
+from bloodc.lexer import tokenize
+from bloodc.parser import parse
+
+
+def run(source, test_mode=False):
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = os.path.join(tmp, "program")
+        compile_to_executable(source, exe, "test.blood", test_mode=test_mode)
+        result = subprocess.run([exe], capture_output=True, text=True, timeout=10)
+        return result
+
+
+class LexerParserTests(unittest.TestCase):
+    def test_numeric_suffixes(self):
+        tokens = tokenize("let x = 60u64 + 1u8")
+        suffixes = [t.suffix for t in tokens if t.kind == "int"]
+        self.assertEqual(suffixes, ["u64", "u8"])
+
+    def test_parse_function_with_effects(self):
+        program = parse("""
+            pub fn main() needs { std.sys.Fs } fails { std.sys.IoError } {
+                println("hi")
+            }
+        """)
+        self.assertEqual(program.decls[0].name, "main")
+
+    def test_syntax_error_has_location(self):
+        with self.assertRaises(BloodError) as ctx:
+            parse("fn main( { }")
+        self.assertIn("error:", str(ctx.exception))
+
+
+class CompileRunTests(unittest.TestCase):
+    def assert_output(self, source, expected):
+        result = run(source)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, expected)
+
+    def test_hello_and_string_concat(self):
+        self.assert_output(
+            'pub fn main() { println("Hello, " + "Blood!") }',
+            "Hello, Blood!\n")
+
+    def test_arithmetic_and_precedence(self):
+        self.assert_output(
+            "pub fn main() { println(2 + 3 * 4) println((2 + 3) * 4) }",
+            "14\n20\n")
+
+    def test_recursion_and_if_expression(self):
+        self.assert_output("""
+            fn fib(n: i64) -> i64 {
+                if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+            }
+            pub fn main() { println(fib(15)) }
+        """, "610\n")
+
+    def test_while_break_continue(self):
+        self.assert_output("""
+            pub fn main() {
+                let mut i = 0
+                let mut total = 0
+                while true {
+                    i += 1
+                    if i == 3 { continue }
+                    if i > 5 { break }
+                    total += i
+                }
+                println(total)
+            }
+        """, "12\n")
+
+    def test_for_range_inclusive(self):
+        self.assert_output("""
+            pub fn main() {
+                let mut total = 0
+                for i in 1..=10 { total += i }
+                println(total)
+            }
+        """, "55\n")
+
+    def test_struct_and_mut_parameter(self):
+        self.assert_output("""
+            struct Counter { value: i64 }
+            fn bump(mut c: Counter) { c.value += 1 }
+            pub fn main() {
+                let mut counter = Counter { value: 41 }
+                bump(mut counter)
+                println(counter.value)
+            }
+        """, "42\n")
+
+    def test_enum_match_with_payload(self):
+        self.assert_output("""
+            enum Shape { Circle(f64), Square(f64), Point }
+            fn area(s: Shape) -> f64 {
+                match s {
+                    .Circle(r) => 3.0 * r * r
+                    .Square(side) => side * side
+                    .Point => 0.0
+                }
+            }
+            pub fn main() {
+                println(area(.Square(4.0)))
+                println(area(Shape.Point))
+            }
+        """, "16\n0\n")
+
+    def test_match_literal_alternatives(self):
+        self.assert_output("""
+            fn kind(n: i64) -> str {
+                match n {
+                    1 | 2 | 3 => "small"
+                    _ => "big"
+                }
+            }
+            pub fn main() { println(kind(2)) println(kind(9)) }
+        """, "small\nbig\n")
+
+    def test_arrays_slices_and_iteration(self):
+        self.assert_output("""
+            fn sum(values: [i64]) -> i64 {
+                let mut total: i64 = 0
+                for v in values { total += v }
+                total
+            }
+            pub fn main() {
+                let xs = [1, 2, 3, 4, 5]
+                println(sum(xs))
+                println(sum(xs[1..4]))
+                println(xs.len())
+                println(xs[0])
+            }
+        """, "15\n9\n5\n1\n")
+
+    def test_array_element_assignment(self):
+        self.assert_output("""
+            pub fn main() {
+                let mut xs = [1, 2, 3]
+                xs[1] = 20
+                println(xs[1])
+            }
+        """, "20\n")
+
+    def test_string_len_and_index(self):
+        self.assert_output("""
+            pub fn main() {
+                let word = "blood"
+                println(word.len())
+                println(word[0])
+            }
+        """, "5\n98\n")
+
+    def test_const_and_casts(self):
+        self.assert_output("""
+            const LIMIT: i64 = 100
+            pub fn main() {
+                let x: u64 = 7u64
+                println(LIMIT + x.to_i64())
+            }
+        """, "107\n")
+
+    def test_let_from_match(self):
+        self.assert_output("""
+            pub fn main() {
+                let label: str = match 2 {
+                    1 => "one"
+                    2 => "two"
+                    _ => "many"
+                }
+                println(label)
+            }
+        """, "two\n")
+
+    def test_test_blocks(self):
+        result = run("""
+            fn double(n: i64) -> i64 { n * 2 }
+            test "doubling" { assert double(21) == 42 }
+        """, test_mode=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("1 test(s) passed", result.stdout)
+
+
+class ErrorTests(unittest.TestCase):
+    def assert_error(self, source, fragment):
+        with self.assertRaises(BloodError) as ctx:
+            compile_to_c(source, "test.blood")
+        self.assertIn(fragment, str(ctx.exception))
+
+    def test_undefined_name(self):
+        self.assert_error("pub fn main() { println(nope) }", "undefined name")
+
+    def test_immutable_assignment(self):
+        self.assert_error(
+            "pub fn main() { let x = 1 x = 2 }", "immutable")
+
+    def test_type_mismatch(self):
+        self.assert_error(
+            'fn f() -> i64 { "text" } pub fn main() { println(f()) }',
+            "type mismatch")
+
+    def test_wrong_arity(self):
+        self.assert_error(
+            "fn f(a: i64) -> i64 { a } pub fn main() { println(f(1, 2)) }",
+            "takes 1 argument")
+
+    def test_refinement_rejects_literal(self):
+        self.assert_error("""
+            type Month = u8 where self >= 1 && self <= 12
+            fn quarter(m: Month) -> str { "Q" }
+            pub fn main() { println(quarter(13)) }
+        """, "outside the range")
+
+    def test_missing_main(self):
+        self.assert_error("fn f() -> i64 { 1 }", "no 'main' function")
+
+    def test_unknown_struct_field(self):
+        self.assert_error("""
+            struct P { x: i64 }
+            pub fn main() { let p = P { x: 1, y: 2 } println(p.x) }
+        """, "unknown field")
+
+
+if __name__ == "__main__":
+    unittest.main()

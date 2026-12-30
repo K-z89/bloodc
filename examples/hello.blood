@@ -1,0 +1,5 @@
+pub fn main() {
+    println("Hello from Blood!")
+    let name = "Kian"
+    println("Salam, " + name)
+}

@@ -1,0 +1,47 @@
+struct Vault {
+    balance: u64,
+    locked: bool,
+}
+
+enum Action {
+    Deposit(u64),
+    Withdraw(u64),
+    Lock,
+    Unlock,
+}
+
+fn apply(mut v: Vault, action: Action) {
+    match action {
+        .Deposit(n) => {
+            if !v.locked {
+                v.balance += n
+            }
+        }
+        .Withdraw(n) => {
+            if !v.locked && v.balance >= n {
+                v.balance -= n
+            }
+        }
+        .Lock => {
+            v.locked = true
+        }
+        .Unlock => {
+            v.locked = false
+        }
+    }
+}
+
+pub fn main() {
+    let mut vault = Vault { balance: 0u64, locked: false }
+    apply(mut vault, .Deposit(100u64))
+    apply(mut vault, .Withdraw(30u64))
+    apply(mut vault, .Lock)
+    apply(mut vault, .Withdraw(50u64))
+    println(vault.balance)
+}
+
+test "locked vault keeps its balance" {
+    let mut vault = Vault { balance: 10u64, locked: true }
+    apply(mut vault, .Withdraw(10u64))
+    assert vault.balance == 10u64
+}

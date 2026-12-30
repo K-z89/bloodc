@@ -1,0 +1,29 @@
+fn sum(values: [i64]) -> i64 {
+    let mut total: i64 = 0
+    for value in values {
+        total += value
+    }
+    total
+}
+
+fn longest(words: [str]) -> str {
+    let mut best = ""
+    for word in words {
+        if word.len() > best.len() {
+            best = word
+        }
+    }
+    best
+}
+
+pub fn main() {
+    let numbers = [3, 1, 4, 1, 5, 9, 2, 6]
+    println(sum(numbers))
+    println(sum(numbers[2..5]))
+    println(longest(["blood", "rust", "zig", "compiler"]))
+}
+
+test "array sum" {
+    assert sum([1, 2, 3]) == 6
+    assert sum([]) == 0
+}
