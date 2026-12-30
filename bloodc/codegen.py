@@ -944,6 +944,7 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
         self.scopes = [{}]
         self.loop_depth = 0
         self.current_ret = "void" if is_main else decl.resolved_ret
+        self.in_main = is_main
         for pname, ptype, mut in decl.resolved_params:
             is_ptr = mut and (is_struct(ptype) or is_enum(ptype) or is_array(ptype))
             self.declare(pname, Var(f"blood_p_{pname}", ptype, mut, is_ptr), decl)
@@ -1145,11 +1146,11 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
             return
         if isinstance(stmt, ast.Return):
             if stmt.value is None:
-                lines.append("return;" if self.current_ret == "void" else f"return {self.zero_value(self.current_ret)};")
+                lines.append("return 0;" if getattr(self, "in_main", False) else "return;" if self.current_ret == "void" else f"return {self.zero_value(self.current_ret)};")
             elif self.current_ret == "void":
                 code, _ = self.gen_expr(stmt.value)
                 lines.append(f"(void)({code});")
-                lines.append("return;")
+                lines.append("return 0;" if getattr(self, "in_main", False) else "return;")
             else:
                 self.gen_return_value(stmt.value, lines)
             return
