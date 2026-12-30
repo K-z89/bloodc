@@ -759,7 +759,7 @@ class Parser:
         if self.check("int", "float", "str"):
             self.advance()
             kind = {"int": "int", "float": "float", "str": "str"}[tok.kind]
-            if kind == "str" and "{" in tok.value:
+            if kind == "str" and ("{" in tok.value or "}}" in tok.value):
                 return self.interpolate(tok, tok.value)
             return self.node(Literal, tok, value=tok.value, kind=kind, suffix=tok.suffix)
         if self.check("true", "false"):

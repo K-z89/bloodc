@@ -120,19 +120,75 @@ static int64_t time(void* t) { (void)t; return 0; }
 static long long llabs(long long value) { return value < 0 ? -value : value; }
 static double fabs(double value) { return __builtin_fabs(value); }
 static double sqrt(double value) { return __builtin_sqrt(value); }
+static double blood_fabs(double v) { return v < 0 ? -v : v; }
+static double sin(double x) {
+    double pi = 3.141592653589793;
+    while (x > pi) x -= 2.0 * pi;
+    while (x < -pi) x += 2.0 * pi;
+    double term = x, sum = x;
+    for (int i = 1; i < 10; i++) {
+        term *= -x * x / ((2.0 * i) * (2.0 * i + 1.0));
+        sum += term;
+    }
+    return sum;
+}
+static double cos(double x) { return sin(x + 1.5707963267948966); }
+static double tan(double x) { return sin(x) / cos(x); }
+static double atan(double x) {
+    double pi = 3.141592653589793;
+    int neg = 0, inv = 0;
+    if (x < 0) { neg = 1; x = -x; }
+    if (x > 1.0) { inv = 1; x = 1.0 / x; }
+    x = x / (1.0 + sqrt(1.0 + x * x));
+    x = x / (1.0 + sqrt(1.0 + x * x));
+    double term = x, sum = x;
+    for (int i = 1; i < 16; i++) {
+        term *= -x * x;
+        sum += term / (2.0 * i + 1.0);
+    }
+    sum *= 4.0;
+    if (inv) sum = pi / 2.0 - sum;
+    return neg ? -sum : sum;
+}
+static double atan2(double y, double x) {
+    double pi = 3.141592653589793;
+    if (x > 0) return atan(y / x);
+    if (x < 0) return y >= 0 ? atan(y / x) + pi : atan(y / x) - pi;
+    return y > 0 ? pi / 2.0 : (y < 0 ? -pi / 2.0 : 0.0);
+}
+static double asin(double x) { return atan2(x, sqrt(1.0 - x * x)); }
+static double acos(double x) { return atan2(sqrt(1.0 - x * x), x); }
+static double exp(double x) {
+    double term = 1.0, sum = 1.0;
+    for (int i = 1; i < 40; i++) { term *= x / i; sum += term; }
+    return sum;
+}
+static double log(double x) {
+    if (x <= 0) return -1e308;
+    int k = 0;
+    while (x > 1.5) { x /= 2.0; k++; }
+    while (x < 0.75) { x *= 2.0; k--; }
+    double y = (x - 1.0) / (x + 1.0);
+    double term = y, sum = y;
+    for (int i = 1; i < 24; i++) {
+        term *= y * y;
+        sum += term / (2.0 * i + 1.0);
+    }
+    return 2.0 * sum + k * 0.6931471805599453;
+}
 static double floor(double value) { return __builtin_floor(value); }
 static double ceil(double value) { return __builtin_ceil(value); }
-static double pow(double base, double exp) {
-    if (exp == 0) return 1;
-    if (exp == (double)(int64_t)exp) {
-        int64_t n = (int64_t)exp;
+static double pow(double base, double exponent) {
+    if (exponent == 0) return 1;
+    if (exponent == (double)(int64_t)exponent) {
+        int64_t n = (int64_t)exponent;
         double result = 1;
         double b = n < 0 ? 1 / base : base;
         if (n < 0) n = -n;
         while (n) { if (n & 1) result *= b; b *= b; n >>= 1; }
         return result;
     }
-    return __builtin_pow(base, exp);
+    return exp(exponent * log(base));
 }
 static long long strtoll(const char* s, char** end, int base) {
     (void)base;

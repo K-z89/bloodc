@@ -2244,8 +2244,11 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
                 self.check_assignable(expected, typ, arg)
                 codes.append(self.cast(code, typ, expected))
             return codes
-        if name in ("sqrt", "floor", "ceil"):
+        if name in ("sqrt", "floor", "ceil", "sin", "cos", "tan", "asin", "acos", "atan", "exp", "log"):
             return f"{name}({args_of(['f64'])[0]})", "f64"
+        if name == "atan2":
+            a, b = args_of(["f64", "f64"])
+            return f"atan2({a}, {b})", "f64"
         if name == "pow":
             a, b = args_of(["f64", "f64"])
             return f"pow({a}, {b})", "f64"

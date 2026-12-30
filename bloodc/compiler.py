@@ -65,7 +65,7 @@ def compile_to_executable(source, output, filename=None, test_mode=False,
         with open(c_path, "w", encoding="utf-8") as fh:
             fh.write(c_code)
         if target == "wasm":
-            command = [compiler, "--target=wasm32", "-nostdlib", "-O2", "-fno-builtin",
+            command = [compiler, "--target=wasm32", "-nostdlib", "-O1", "-fno-builtin",
                        "-Wl,--no-entry", "-Wl,--export=main",
                        "-Wl,--export-memory", "-Wl,--allow-undefined",
                        c_path, "-o", output]
