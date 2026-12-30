@@ -470,6 +470,32 @@ static const char* blood_to_str_f64(double value) {
     snprintf(buf, 64, "%g", value);
     return buf;
 }
+static const char* blood_str_replace(const char* s, const char* from, const char* to) {
+    if (!*from) return strdup(s);
+    size_t from_len = strlen(from), to_len = strlen(to);
+    size_t count = 0;
+    const char* p = s;
+    while ((p = strstr(p, from)) != NULL) { count++; p += from_len; }
+    char* out = (char*)malloc(strlen(s) + count * to_len + 1);
+    char* w = out;
+    p = s;
+    const char* hit;
+    while ((hit = strstr(p, from)) != NULL) {
+        memcpy(w, p, (size_t)(hit - p));
+        w += hit - p;
+        memcpy(w, to, to_len);
+        w += to_len;
+        p = hit + from_len;
+    }
+    strcpy(w, p);
+    return out;
+}
+static const char* blood_chr(int64_t code) {
+    char* out = (char*)malloc(2);
+    out[0] = (char)code;
+    out[1] = '\\0';
+    return out;
+}
 static bool blood_str_starts_with(const char* s, const char* prefix) {
     return strncmp(s, prefix, strlen(prefix)) == 0;
 }
@@ -541,6 +567,29 @@ static BloodArray_str blood_str_split(const char* s, const char* sep) {
         out.data[out.len++] = piece;
         if (!hit) break;
         start = hit + sep_len;
+    }
+    return out;
+}""")
+        out.append("""static BloodArray_str blood_str_split_whitespace(const char* s) {
+    BloodArray_str out;
+    out.len = 0;
+    out.data = (const char**)malloc(sizeof(const char*) * 16);
+    int64_t cap = 16;
+    const char* p = s;
+    while (*p) {
+        while (*p == ' ' || *p == '\\t' || *p == '\\n' || *p == '\\r') p++;
+        if (!*p) break;
+        const char* start = p;
+        while (*p && *p != ' ' && *p != '\\t' && *p != '\\n' && *p != '\\r') p++;
+        size_t len = (size_t)(p - start);
+        char* piece = (char*)malloc(len + 1);
+        memcpy(piece, start, len);
+        piece[len] = '\\0';
+        if (out.len == cap) {
+            cap *= 2;
+            out.data = (const char**)realloc(out.data, sizeof(const char*) * (size_t)cap);
+        }
+        out.data[out.len++] = piece;
     }
     return out;
 }""")
@@ -1510,12 +1559,32 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
         if expr.kind == "float":
             return repr(expr.value), "f64"
         if expr.kind == "str":
-            return json.dumps(expr.value, ensure_ascii=False), "str"
+            return self.c_string(expr.value), "str"
         if expr.kind == "bool":
             return ("true" if expr.value else "false"), "bool"
         if expr.kind == "void":
             return "0", "void"
         self.error("unsupported literal", expr)
+
+    def c_string(self, value):
+        out = ['"']
+        for ch in value:
+            if ch == '"':
+                out.append('\\"')
+            elif ch == "\\":
+                out.append("\\\\")
+            elif ch == "\n":
+                out.append("\\n")
+            elif ch == "\t":
+                out.append("\\t")
+            elif ch == "\r":
+                out.append("\\r")
+            elif ord(ch) < 32:
+                out.append(f"\\x{ord(ch):02x}")
+            else:
+                out.append(ch)
+        out.append('"')
+        return "".join(out)
 
     def gen_binop(self, expr):
         if expr.op in ("&&", "||"):
@@ -2068,6 +2137,11 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
         if method == "split" and len(expr.args) == 1:
             self.array_elems.add("str")
             return f"blood_str_split({obj_code}, {arg_str()})", ("array", "str")
+        if method == "replace" and len(expr.args) == 2:
+            return f"blood_str_replace({obj_code}, {arg_str(0)}, {arg_str(1)})", "str"
+        if method == "split_whitespace" and not expr.args:
+            self.array_elems.add("str")
+            return f"blood_str_split_whitespace({obj_code})", ("array", "str")
         if method == "parse_i64" and not expr.args:
             return f"strtoll({obj_code}, NULL, 10)", "i64"
         if method == "parse_f64" and not expr.args:
@@ -2195,6 +2269,8 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
             if is_num(typ):
                 return f"blood_to_str_i64({code})", "str"
             self.error(f"to_str() is not available for {type_name(typ)}", expr)
+        if name == "chr":
+            return f"blood_chr({args_of(['i64'])[0]})", "str"
         if name == "read_file":
             return f"blood_read_file({args_of(['str'])[0]})", "str"
         if name == "write_file":

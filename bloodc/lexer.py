@@ -87,7 +87,7 @@ def tokenize(source, filename=None):
                         break
                     esc = source[i]
                     chars.append({
-                        "n": "\n", "t": "\t", "r": "\r", "0": "\0",
+                        "n": "\n", "t": "\t", "r": "\r", "0": "\0", "e": "\x1b",
                         "\\": "\\", '"': '"', "'": "'",
                     }.get(esc, esc))
                     advance()
