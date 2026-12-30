@@ -1,6 +1,6 @@
 """bloodc: a compiler for the Blood core language."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from .compiler import check, compile_to_c, compile_to_executable
 from .errors import BloodError

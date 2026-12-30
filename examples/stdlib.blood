@@ -1,0 +1,43 @@
+fn parse_positive(s: str) -> Result<i64, str> {
+    let n = s.parse_i64()
+    if n > 0 {
+        .Ok(n)
+    } else {
+        .Err("not positive")
+    }
+}
+
+fn double_it(s: str) -> Result<i64, str> {
+    let n = parse_positive(s)?
+    .Ok(n * 2)
+}
+
+pub fn main() {
+    let numbers = [5, 3, 8, 1, 9, 2]
+    let big = numbers
+        .map(|x: i64| x * 2)
+        .filter(|x: i64| x > 8)
+    println(big.fold(0, |acc: i64, x: i64| acc + x))
+
+    let mut words = "blood,rust,zig".split(",")
+    words.push("go")
+    words.sort()
+    for word in words {
+        println(word)
+    }
+
+    println("  Hello, Blood  ".trim().upper())
+    println(sqrt(144.0))
+    match double_it("21") {
+        .Ok(n) => println(n)
+        .Err(e) => println(e)
+    }
+    println(args().len())
+}
+
+test "result propagation" {
+    match double_it("-1") {
+        .Ok(n) => assert false
+        .Err(e) => assert e == "not positive"
+    }
+}

@@ -6,7 +6,7 @@ KEYWORDS = {
     "fn", "pub", "let", "mut", "if", "else", "while", "for", "in", "loop",
     "break", "continue", "return", "struct", "enum", "match", "true",
     "false", "const", "type", "needs", "fails", "test", "assert", "move",
-    "view", "where", "as", "use", "import",
+    "view", "where", "as", "use", "import", "impl", "self",
 }
 
 MULTI = [

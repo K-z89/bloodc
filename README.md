@@ -30,6 +30,7 @@ bloodc examples/fibonacci.blood -o fib && ./fib
 bloodc examples/vault.blood --test     # run the file's test blocks
 bloodc examples/arrays.blood --check    # type-check only
 bloodc examples/hello.blood --emit-c hello.c -o hello
+bloodc examples/modules/main.blood -o app && ./app   # multi-file imports
 ```
 
 ## Example
@@ -72,7 +73,9 @@ test "locked vault keeps its balance" {
 ```
 
 More examples live in [`examples/`](examples/): hello world, Fibonacci,
-FizzBuzz with refinement types, arrays and slices, and the vault above.
+FizzBuzz with refinement types, arrays and slices, generics with `impl`
+methods, the standard library with `Result` propagation, multi-file modules
+under `examples/modules/`, and the vault above.
 
 ## Supported language
 
@@ -98,14 +101,32 @@ FizzBuzz with refinement types, arrays and slices, and the vault above.
   iteration
 - **Strings** — literals, concatenation with `+`, equality, `.len()`,
   byte indexing, `print` / `println` for strings, numbers and bools
+- **Generics** — generic functions, structs and enums with type inference
+  and monomorphization: `fn identity<T>(x: T) -> T`, `Box<T>`, `Option<T>`,
+  `Result<T, E>`
+- **Methods** — `impl` blocks with `self` / `mut self`, including generic
+  methods like `box.map(|x: i64| x + 1)`
+- **Closures** — `|x: i64| x * 2`, function types `fn(i64) -> i64`, and
+  higher-order array operations `map` / `filter` / `fold`
+- **Error propagation** — `let n = parse_positive(s)?` unwraps `Result` /
+  `Option` and returns the error early
+- **Tuples** — `(i64, str)` types, `(1, "two")` literals, `pair.0` access
+- **Standard library** — array `push` / `pop` / `contains` / `sort` /
+  `reverse`; string `upper` / `lower` / `trim` / `contains` / `starts_with` /
+  `ends_with` / `split` / `parse_i64` / `parse_f64`; `sqrt`, `pow`, `abs`,
+  `min`, `max`, `floor`, `ceil`, `random_i64`, `read_file`, `write_file`,
+  `input`, `args`, `env`, `exit`, `panic`
+- **Modules** — `import "mathlib.blood"` merges files relative to the
+  importing file, with cycle protection
 - **Tests** — `test "name" { assert ... }` blocks, run with `--test`
-- **Diagnostics** — errors carry `file:line:column` and explain the problem
-  (undefined names, type mismatches, immutable assignment, wrong arity,
-  unknown fields, out-of-range refinement literals, …)
+- **Diagnostics** — errors carry `file:line:column`, the offending source
+  line, and a caret pointing at the problem
+- **Optimization** — constant folding at compile time, plus `-O2` from the
+  system C compiler
 
 ## Not yet supported
 
-Generics, closures, the full standard library (UI, HTTP, SQL, …), effect
+Capturing closures, the full standard library (UI, HTTP, SQL, …), effect
 checking for `needs`/`fails`, ownership/borrow checking, model checking,
 property-based testing, WebAssembly output, and incremental compilation.
 These are the roadmap, roughly in that order.
@@ -131,7 +152,7 @@ native executable
 python3 -m unittest discover -s tests -v
 ```
 
-24 tests cover the lexer, parser, code generation (by compiling and running
+33 tests cover the lexer, parser, code generation (by compiling and running
 programs), and error diagnostics. Requires Python 3.10+ and a C compiler.
 
 ## License

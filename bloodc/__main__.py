@@ -48,7 +48,7 @@ def main(argv=None):
         print(f"compiled {args.input} -> {output}")
         return 0
     except BloodError as exc:
-        print(str(exc), file=sys.stderr)
+        print(exc.format_with_source(source), file=sys.stderr)
         return 1
 
 

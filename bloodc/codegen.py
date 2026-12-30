@@ -36,11 +36,23 @@ def is_enum(t):
     return isinstance(t, tuple) and t[0] == "enum"
 
 
+def is_tuple(t):
+    return isinstance(t, tuple) and t[0] == "tuple"
+
+
+def is_fn(t):
+    return isinstance(t, tuple) and t[0] == "fn"
+
+
 def type_name(t):
     if is_array(t):
         return f"[{type_name(t[1])}]"
     if is_struct(t) or is_enum(t):
         return t[1]
+    if is_tuple(t):
+        return "(" + ", ".join(type_name(x) for x in t[1]) + ")"
+    if is_fn(t):
+        return "fn(" + ", ".join(type_name(x) for x in t[1]) + ") -> " + type_name(t[2])
     return str(t)
 
 
@@ -63,7 +75,19 @@ class CodeGen:
         self.consts = {}
         self.aliases = {}
         self.tests = []
-        self.array_elems = set()
+        self.generic_structs = {}
+        self.generic_enums = {}
+        self.generic_fns = {}
+        self.impls = {}
+        self.instantiations = {}
+        self.fn_types = set()
+        self.tuple_types = set()
+        self.extra_bodies = []
+        self.pending_bodies = []
+        self.map_uses = set()
+        self.filter_uses = set()
+        self.fold_uses = set()
+        self.array_elems = {'str'}
         self.counter = 0
         self.scopes = []
         self.loop_depth = 0
@@ -81,23 +105,43 @@ class CodeGen:
     def collect_decls(self):
         for decl in self.program.decls:
             if isinstance(decl, ast.StructDecl):
-                if decl.name in self.structs:
+                if decl.type_params:
+                    self.generic_structs[decl.name] = decl
+                elif decl.name in self.structs:
                     self.error(f"duplicate struct '{decl.name}'", decl)
-                self.structs[decl.name] = decl
+                else:
+                    self.structs[decl.name] = decl
             elif isinstance(decl, ast.EnumDecl):
-                if decl.name in self.enums:
+                if decl.type_params:
+                    self.generic_enums[decl.name] = decl
+                elif decl.name in self.enums:
                     self.error(f"duplicate enum '{decl.name}'", decl)
-                self.enums[decl.name] = decl
+                else:
+                    self.enums[decl.name] = decl
             elif isinstance(decl, ast.FnDecl):
-                if decl.name in self.functions:
+                if decl.type_params:
+                    self.generic_fns[decl.name] = decl
+                elif decl.name in self.functions:
                     self.error(f"duplicate function '{decl.name}'", decl)
-                self.functions[decl.name] = decl
+                else:
+                    self.functions[decl.name] = decl
             elif isinstance(decl, ast.ConstDecl):
                 self.consts[decl.name] = decl
             elif isinstance(decl, ast.TypeAlias):
                 self.aliases[decl.name] = decl
             elif isinstance(decl, ast.TestDecl):
                 self.tests.append(decl)
+            elif isinstance(decl, ast.ImplDecl):
+                self.impls.setdefault(decl.name, []).extend(decl.methods)
+            elif isinstance(decl, ast.ImportDecl):
+                self.error("imports must be resolved before code generation", decl)
+        self.generic_enums.setdefault("Option", ast.EnumDecl(
+            name="Option", type_params=["T"],
+            variants=[("Some", ast.TypeRef(name="T")), ("None", None)]))
+        self.generic_enums.setdefault("Result", ast.EnumDecl(
+            name="Result", type_params=["T", "E"],
+            variants=[("Ok", ast.TypeRef(name="T")),
+                      ("Err", ast.TypeRef(name="E"))]))
         for decl in list(self.structs.values()):
             decl.resolved_fields = [(name, self.resolve_type(t, decl))
                                     for name, t in decl.fields]
@@ -111,6 +155,94 @@ class CodeGen:
             decl.resolved_ret = self.resolve_type(decl.ret, decl) if decl.ret else "void"
         for decl in list(self.consts.values()):
             decl.resolved_type = self.resolve_type(decl.type, decl) if decl.type else None
+
+    def substitute(self, tref, subst, node=None):
+        if tref is None:
+            return "void"
+        if tref.name in subst and not tref.args and tref.elem is None:
+            return subst[tref.name]
+        if tref.name == "slice":
+            return ("array", self.substitute(tref.elem, subst, node))
+        if tref.name == "tuple":
+            result = ("tuple", tuple(self.substitute(a, subst, node)
+                                     for a in tref.args))
+            self.tuple_types.add(result)
+            return result
+        if tref.name == "fn":
+            result = ("fn",
+                      tuple(self.substitute(a, subst, node) for a in tref.args),
+                      self.substitute(tref.elem, subst, node) if tref.elem else "void")
+            self.fn_types.add(result)
+            return result
+        if tref.name in self.generic_structs:
+            args = tuple(self.substitute(a, subst, node) for a in tref.args)
+            return self.instantiate_struct(tref.name, args, node)
+        if tref.name in self.generic_enums:
+            args = tuple(self.substitute(a, subst, node) for a in tref.args)
+            return self.instantiate_enum(tref.name, args, node)
+        return self.resolve_type(tref, node)
+
+    def instantiate_struct(self, name, args, node=None):
+        template = self.generic_structs[name]
+        if len(args) != len(template.type_params):
+            self.error(f"{name} takes {len(template.type_params)} type "
+                       f"argument(s), got {len(args)}", node)
+        mangled = name + "_" + "_".join(self.type_suffix(a) for a in args)
+        if mangled not in self.structs:
+            subst = dict(zip(template.type_params, args))
+            decl = ast.StructDecl(name=mangled, fields=template.fields)
+            decl.resolved_fields = [
+                (fname, self.substitute(t, subst, node))
+                for fname, t in template.fields]
+            self.structs[mangled] = decl
+            self.instantiations[mangled] = (name, args)
+        return ("struct", mangled)
+
+    def instantiate_enum(self, name, args, node=None):
+        template = self.generic_enums[name]
+        if len(args) != len(template.type_params):
+            self.error(f"{name} takes {len(template.type_params)} type "
+                       f"argument(s), got {len(args)}", node)
+        mangled = name + "_" + "_".join(self.type_suffix(a) for a in args)
+        if mangled not in self.enums:
+            subst = dict(zip(template.type_params, args))
+            decl = ast.EnumDecl(name=mangled, variants=template.variants)
+            decl.resolved_variants = [
+                (vname, self.substitute(t, subst, node) if t else None)
+                for vname, t in template.variants]
+            self.enums[mangled] = decl
+            self.instantiations[mangled] = (name, args)
+        return ("enum", mangled)
+
+    def unify(self, tref, actual, type_params, subst, node=None):
+        if tref is None:
+            return
+        if tref.name in type_params and not tref.args:
+            if tref.name in subst and subst[tref.name] != actual:
+                self.error(f"conflicting types for {tref.name}: "
+                           f"{type_name(subst[tref.name])} and {type_name(actual)}",
+                           node)
+            subst[tref.name] = actual
+            return
+        if tref.name == "slice" and is_array(actual):
+            self.unify(tref.elem, actual[1], type_params, subst, node)
+            return
+        if tref.name == "fn" and is_fn(actual):
+            for a, b in zip(tref.args, actual[1]):
+                self.unify(a, b, type_params, subst, node)
+            if tref.elem is not None:
+                self.unify(tref.elem, actual[2], type_params, subst, node)
+            return
+        if tref.name == "tuple" and is_tuple(actual):
+            for a, b in zip(tref.args, actual[1]):
+                self.unify(a, b, type_params, subst, node)
+            return
+        if tref.name in self.generic_structs or tref.name in self.generic_enums:
+            base, args = self.instantiations.get(actual[1], (None, ())) \
+                if isinstance(actual, tuple) else (None, ())
+            if base == tref.name:
+                for a, b in zip(tref.args, args):
+                    self.unify(a, b, type_params, subst, node)
 
     def resolve_type(self, tref, node=None):
         if tref is None:
@@ -128,9 +260,22 @@ class CodeGen:
             return ("struct", name)
         if name in self.enums:
             return ("enum", name)
-        if name == "Option" and tref.args:
-            inner = self.resolve_type(tref.args[0], node)
-            return ("array", inner)
+        if name == "tuple":
+            result = ("tuple", tuple(self.resolve_type(a, node) for a in tref.args))
+            self.tuple_types.add(result)
+            return result
+        if name == "fn":
+            result = ("fn",
+                      tuple(self.resolve_type(a, node) for a in tref.args),
+                      self.resolve_type(tref.elem, node) if tref.elem else "void")
+            self.fn_types.add(result)
+            return result
+        if name in self.generic_structs:
+            args = tuple(self.resolve_type(a, node) for a in tref.args)
+            return self.instantiate_struct(name, args, tref)
+        if name in self.generic_enums:
+            args = tuple(self.resolve_type(a, node) for a in tref.args)
+            return self.instantiate_enum(name, args, tref)
         self.error(f"unknown type '{name}'", tref)
 
     def alias_of(self, tref):
@@ -144,6 +289,13 @@ class CodeGen:
             return f"BloodArray_{self.type_suffix(t[1])}"
         if is_struct(t) or is_enum(t):
             return f"Blood_{t[1]}"
+        if is_tuple(t):
+            self.tuple_types.add(t)
+            return "BloodTuple_" + "_".join(self.type_suffix(x) for x in t[1])
+        if is_fn(t):
+            self.fn_types.add(t)
+            return "BloodFn_" + "_".join(
+                [self.type_suffix(x) for x in t[1]] + [self.type_suffix(t[2])])
         return C_TYPES[t]
 
     def type_suffix(self, t):
@@ -151,13 +303,19 @@ class CodeGen:
             return "array_" + self.type_suffix(t[1])
         if is_struct(t) or is_enum(t):
             return t[1]
+        if is_tuple(t):
+            return "tuple_" + "_".join(self.type_suffix(x) for x in t[1])
+        if is_fn(t):
+            return "fn_" + "_".join(
+                [self.type_suffix(x) for x in t[1]] + [self.type_suffix(t[2])])
         return t
 
     def generate(self):
         consts_code = self.gen_consts()
         bodies = []
         for decl in self.program.decls:
-            if isinstance(decl, ast.FnDecl) and decl.name != "main":
+            if isinstance(decl, ast.FnDecl) and decl.name != "main" \
+                    and not decl.type_params:
                 bodies.append(self.gen_function(decl))
         main_decl = self.functions.get("main")
         if self.test_mode:
@@ -167,21 +325,86 @@ class CodeGen:
         else:
             self.error("no 'main' function found (use --test to run test blocks)")
 
+        while self.pending_bodies:
+            bodies.append(self.gen_function(self.pending_bodies.pop(0)))
+        bodies = self.extra_bodies + bodies
         parts = [self.prelude()]
+        parts.append(self.gen_fn_tuple_typedefs())
         parts.append(self.gen_array_typedefs())
         parts.append(self.gen_type_decls())
         parts.append(self.gen_array_helpers())
+        parts.append(self.gen_stdlib_helpers())
         parts.append(self.gen_prototypes())
         parts.append(consts_code)
         parts.extend(bodies)
         return "\n\n".join(p for p in parts if p) + "\n"
 
     def prelude(self):
-        return """#include <stdbool.h>
+        return """#define _POSIX_C_SOURCE 200809L
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
+#include <time.h>
+
+static int blood_argc;
+static char** blood_argv;
+static const char* blood_read_file(const char* path) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return "";
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char* buf = (char*)malloc((size_t)size + 1);
+    size_t read = fread(buf, 1, (size_t)size, f);
+    buf[read] = '\\0';
+    fclose(f);
+    return buf;
+}
+static bool blood_write_file(const char* path, const char* content) {
+    FILE* f = fopen(path, "wb");
+    if (!f) return false;
+    fputs(content, f);
+    fclose(f);
+    return true;
+}
+static const char* blood_input_line(void) {
+    char* line = NULL;
+    size_t cap = 0;
+    ssize_t n = getline(&line, &cap, stdin);
+    if (n < 0) return "";
+    while (n > 0 && (line[n - 1] == '\\n' || line[n - 1] == '\\r')) line[--n] = '\\0';
+    return line;
+}
+static const char* blood_str_upper(const char* s) {
+    char* out = strdup(s);
+    for (char* p = out; *p; p++) if (*p >= 'a' && *p <= 'z') *p -= 32;
+    return out;
+}
+static const char* blood_str_lower(const char* s) {
+    char* out = strdup(s);
+    for (char* p = out; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 32;
+    return out;
+}
+static const char* blood_str_trim(const char* s) {
+    while (*s == ' ' || *s == '\\t' || *s == '\\n' || *s == '\\r') s++;
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\\t' ||
+           s[len - 1] == '\\n' || s[len - 1] == '\\r')) len--;
+    char* out = (char*)malloc(len + 1);
+    memcpy(out, s, len);
+    out[len] = '\\0';
+    return out;
+}
+static bool blood_str_starts_with(const char* s, const char* prefix) {
+    return strncmp(s, prefix, strlen(prefix)) == 0;
+}
+static bool blood_str_ends_with(const char* s, const char* suffix) {
+    size_t ls = strlen(s), lx = strlen(suffix);
+    return ls >= lx && strcmp(s + ls - lx, suffix) == 0;
+}
 
 static const char* blood_str_concat(const char* a, const char* b) {
     size_t la = strlen(a), lb = strlen(b);
@@ -194,6 +417,113 @@ static void blood_assert_fail(const char* file, int line) {
     fprintf(stderr, "assertion failed at %s:%d\\n", file, line);
     exit(1);
 }"""
+
+    def gen_fn_tuple_typedefs(self):
+        out = []
+        for t in sorted(self.tuple_types, key=lambda x: len(str(x))):
+            fields = " ".join(f"{self.c_type(x)} _{i};"
+                              for i, x in enumerate(t[1]))
+            out.append(f"typedef struct {{ {fields} }} {self.c_type(t)};")
+        for t in sorted(self.fn_types, key=lambda x: len(str(x))):
+            params = ", ".join(self.c_type(x) for x in t[1]) or "void"
+            out.append(f"typedef {self.c_type(t[2])} (*{self.c_type(t)})({params});")
+        return "\n".join(out)
+
+    def gen_stdlib_helpers(self):
+        out = []
+        self.array_elems.add("str")
+        out.append("""static BloodArray_str blood_args(void) {
+    return blood_make_array_str((const char**)blood_argv, blood_argc);
+}
+static BloodArray_str blood_str_split(const char* s, const char* sep) {
+    BloodArray_str out;
+    out.len = 0;
+    out.data = (const char**)malloc(sizeof(const char*) * 16);
+    int64_t cap = 16;
+    size_t sep_len = strlen(sep);
+    const char* start = s;
+    while (true) {
+        const char* hit = sep_len ? strstr(start, sep) : NULL;
+        size_t len = hit ? (size_t)(hit - start) : strlen(start);
+        char* piece = (char*)malloc(len + 1);
+        memcpy(piece, start, len);
+        piece[len] = '\\0';
+        if (out.len == cap) {
+            cap *= 2;
+            out.data = (const char**)realloc(out.data, sizeof(const char*) * (size_t)cap);
+        }
+        out.data[out.len++] = piece;
+        if (!hit) break;
+        start = hit + sep_len;
+    }
+    return out;
+}""")
+        for elem in sorted(self.array_elems, key=lambda x: str(x)):
+            suffix = self.type_suffix(elem)
+            c_elem = self.c_type(elem)
+            eq = f"strcmp(arr.data[i], value) == 0" if elem == "str" \
+                else "arr.data[i] == value"
+            cmp_expr = "strcmp(a, b)" if elem == "str" else "(*a > *b) - (*a < *b)"
+            cmp_args = "const char* const* a, const char* const* b" if elem == "str" \
+                else f"const {c_elem}* a, const {c_elem}* b"
+            cmp_body = "return strcmp(*a, *b);" if elem == "str" \
+                else "return (*a > *b) - (*a < *b);"
+            out.append(f"""static void blood_push_{suffix}(BloodArray_{suffix}* arr, {c_elem} value) {{
+    arr->data = ({c_elem}*)realloc(arr->data, sizeof({c_elem}) * (size_t)(arr->len + 1));
+    arr->data[arr->len++] = value;
+}}
+static {c_elem} blood_pop_{suffix}(BloodArray_{suffix}* arr) {{
+    return arr->len > 0 ? arr->data[--arr->len] : ({c_elem})0;
+}}
+static bool blood_contains_{suffix}(BloodArray_{suffix} arr, {c_elem} value) {{
+    for (int64_t i = 0; i < arr.len; i++) if ({eq}) return true;
+    return false;
+}}
+static void blood_reverse_{suffix}(BloodArray_{suffix}* arr) {{
+    for (int64_t i = 0, j = arr->len - 1; i < j; i++, j--) {{
+        {c_elem} tmp = arr->data[i];
+        arr->data[i] = arr->data[j];
+        arr->data[j] = tmp;
+    }}
+}}
+static int blood_cmp_{suffix}(const void* pa, const void* pb) {{
+    {cmp_args.replace('a,', 'a = (const void*)pa,').replace('b', 'b = (const void*)pb', 1) if False else ''}
+    const {c_elem}* a = (const {c_elem}*)pa;
+    const {c_elem}* b = (const {c_elem}*)pb;
+    {cmp_body}
+}}
+static void blood_sort_{suffix}(BloodArray_{suffix}* arr) {{
+    qsort(arr->data, (size_t)arr->len, sizeof({c_elem}), blood_cmp_{suffix});
+}}""")
+        for elem, ret in sorted(self.map_uses, key=lambda x: str(x)):
+            es, rs = self.type_suffix(elem), self.type_suffix(ret)
+            fn_t = ("fn", (elem,), ret)
+            out.append(f"""static BloodArray_{rs} blood_map_{es}_{rs}(BloodArray_{es} arr, {self.c_type(fn_t)} f) {{
+    BloodArray_{rs} out;
+    out.len = arr.len;
+    out.data = ({self.c_type(ret)}*)malloc(sizeof({self.c_type(ret)}) * (size_t)(arr.len > 0 ? arr.len : 1));
+    for (int64_t i = 0; i < arr.len; i++) out.data[i] = f(arr.data[i]);
+    return out;
+}}""")
+        for elem in sorted(self.filter_uses, key=lambda x: str(x)):
+            es = self.type_suffix(elem)
+            fn_t = ("fn", (elem,), "bool")
+            out.append(f"""static BloodArray_{es} blood_filter_{es}(BloodArray_{es} arr, {self.c_type(fn_t)} f) {{
+    BloodArray_{es} out;
+    out.len = 0;
+    out.data = ({self.c_type(elem)}*)malloc(sizeof({self.c_type(elem)}) * (size_t)(arr.len > 0 ? arr.len : 1));
+    for (int64_t i = 0; i < arr.len; i++) if (f(arr.data[i])) out.data[out.len++] = arr.data[i];
+    return out;
+}}""")
+        for elem, acc in sorted(self.fold_uses, key=lambda x: str(x)):
+            es, acs = self.type_suffix(elem), self.type_suffix(acc)
+            fn_t = ("fn", (acc, elem), acc)
+            out.append(f"""static {self.c_type(acc)} blood_fold_{es}_{acs}(BloodArray_{es} arr, {self.c_type(acc)} init, {self.c_type(fn_t)} f) {{
+    {self.c_type(acc)} acc = init;
+    for (int64_t i = 0; i < arr.len; i++) acc = f(acc, arr.data[i]);
+    return acc;
+}}""")
+        return "\n\n".join(out)
 
     def gen_type_decls(self):
         out = []
@@ -286,7 +616,7 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
 
     def fn_signature(self, decl, is_main=False):
         if is_main:
-            return "int main(void)"
+            return "int main(int argc, char** argv)"
         params = []
         for pname, ptype, mut in decl.resolved_params:
             c = self.c_type(ptype)
@@ -312,7 +642,7 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
         return "\n".join(out)
 
     def gen_test_main(self):
-        lines = ["int main(void) {"]
+        lines = ["int main(int argc, char** argv) {", "    blood_argc = argc; blood_argv = argv;"]
         for decl in self.tests:
             self.scopes = [{}]
             self.current_ret = "void"
@@ -335,15 +665,27 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
             is_ptr = mut and (is_struct(ptype) or is_enum(ptype) or is_array(ptype))
             self.declare(pname, Var(f"blood_p_{pname}", ptype, mut, is_ptr), decl)
         body_lines = []
+        if is_main:
+            body_lines.append("blood_argc = argc; blood_argv = argv;")
+            body_lines.append("srand((unsigned)time(NULL));")
         self.gen_block_into(decl.body, body_lines, tail_as_return=True)
         if is_main:
             body_lines.append("return 0;")
         elif decl.resolved_ret != "void":
-            body_lines.append("return 0;")
+            body_lines.append(f"return {self.zero_value(decl.resolved_ret)};")
         signature = self.fn_signature(decl, is_main)
         indented = "\n".join("    " + line if line else line
                              for line in "\n".join(body_lines).split("\n"))
         return f"{signature} {{\n{indented}\n}}"
+
+    def zero_value(self, t):
+        if t == "str":
+            return '""'
+        if is_fn(t):
+            return "NULL"
+        if is_num(t) or t == "bool":
+            return "0"
+        return f"({self.c_type(t)}){{0}}"
 
     def declare(self, name, var, node=None):
         if name != "_" and name in self.scopes[-1]:
@@ -380,6 +722,12 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
         self.scopes.pop()
 
     def gen_return_value(self, expr, lines):
+        if isinstance(expr, ast.Try):
+            tmp = self.fresh("ret")
+            lines.append(f"{self.c_type(self.current_ret)} {tmp};")
+            self.gen_try_assign(tmp, self.current_ret, expr, lines)
+            lines.append(f"return {tmp};")
+            return
         if isinstance(expr, (ast.If, ast.Match, ast.Block)):
             tmp = self.fresh("ret")
             lines.append(f"{self.c_type(self.current_ret)} {tmp};")
@@ -458,6 +806,18 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
             declared = self.resolve_type(stmt.type, stmt) if stmt.type else None
             self.check_refinement(self.alias_of(stmt.type), stmt.value)
             c_name = self.fresh(stmt.name if stmt.name != "_" else "tmp")
+            if isinstance(stmt.value, ast.Try):
+                if declared is None:
+                    _, inner_type = self.gen_expr(stmt.value.expr)
+                    if not is_enum(inner_type):
+                        self.error("'?' needs an Option or Result value", stmt)
+                    _, inner_args = self.instantiations.get(
+                        inner_type[1], (None, ()))
+                    declared = inner_args[0] if inner_args else "i64"
+                lines.append(f"{self.c_type(declared)} {c_name};")
+                self.declare(stmt.name, Var(c_name, declared, stmt.mut), stmt)
+                self.gen_try_assign(c_name, declared, stmt.value, lines)
+                return
             if isinstance(stmt.value, (ast.If, ast.Match, ast.Block)):
                 if declared is None:
                     self.error("a type annotation is required when initializing "
@@ -490,7 +850,7 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
             return
         if isinstance(stmt, ast.Return):
             if stmt.value is None:
-                lines.append("return;" if self.current_ret == "void" else "return 0;")
+                lines.append("return;" if self.current_ret == "void" else f"return {self.zero_value(self.current_ret)};")
             elif self.current_ret == "void":
                 code, _ = self.gen_expr(stmt.value)
                 lines.append(f"(void)({code});")
@@ -658,7 +1018,45 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
             return
         self.error("unsupported branch", expr)
 
+    def gen_try_assign(self, lhs, target_type, expr, lines):
+        code, typ = self.gen_expr(expr.expr)
+        if not is_enum(typ):
+            self.error("'?' needs an Option or Result value", expr)
+        base, args = self.instantiations.get(typ[1], (typ[1], ()))
+        if base not in ("Option", "Result"):
+            self.error("'?' needs an Option or Result value", expr)
+        ok_variant = "Some" if base == "Option" else "Ok"
+        err_variant = "None" if base == "Option" else "Err"
+        tmp = self.fresh("try")
+        lines.append(f"{self.c_type(typ)} {tmp} = {code};")
+        lines.append(f"if ({tmp}.tag != BLOOD_{typ[1]}_{ok_variant}) {{")
+        if self.current_ret == "void":
+            lines.append("return;")
+        else:
+            ret_base, ret_args = self.instantiations.get(
+                self.current_ret[1], (None, ())) if is_enum(self.current_ret) \
+                else (None, ())
+            if ret_base != base:
+                self.error("'?' can only be used in a function returning "
+                           f"{base}", expr)
+            if base == "Option":
+                lines.append(
+                    f"return (Blood_{self.current_ret[1]})"
+                    f"{{.tag = BLOOD_{self.current_ret[1]}_None}};")
+            else:
+                lines.append(
+                    f"return (Blood_{self.current_ret[1]})"
+                    f"{{.tag = BLOOD_{self.current_ret[1]}_Err, "
+                    f".data.Err = {tmp}.data.Err}};")
+        lines.append("}")
+        payload_type = args[0] if args else target_type
+        self.check_assignable(target_type, payload_type, expr)
+        lines.append(f"{lhs} = {tmp}.data.{ok_variant};")
+
     def gen_assign_from(self, lhs, target_type, expr, lines):
+        if isinstance(expr, ast.Try):
+            self.gen_try_assign(lhs, target_type, expr, lines)
+            return
         if isinstance(expr, ast.Block):
             self.scopes.append({})
             for stmt in expr.stmts:
@@ -721,6 +1119,9 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
                     self.gen_block_assign(target, target_type, arm.body, lines)
                 else:
                     self.gen_block_into(arm.body, lines)
+            elif isinstance(arm.body, (ast.Assert, ast.Return, ast.Break,
+                                       ast.Continue)):
+                self.gen_stmt(arm.body, lines)
             elif target is not None:
                 self.gen_assign_from(target, target_type, arm.body, lines)
             elif isinstance(arm.body, (ast.If, ast.Match)):
@@ -822,9 +1223,27 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
         if isinstance(expr, ast.ArrayLit):
             return self.gen_array_lit(expr, expected)
         if isinstance(expr, ast.StructLit):
+            expr._expected = expected
             return self.gen_struct_lit(expr)
         if isinstance(expr, ast.VariantLit):
             return self.gen_variant_lit(expr, expected)
+        if isinstance(expr, ast.TupleLit):
+            codes = []
+            types = []
+            expected_items = expected[1] if is_tuple(expected) else [None] * len(expr.items)
+            for item, exp in zip(expr.items, expected_items):
+                code, typ = self.gen_expr(item, expected=exp)
+                codes.append(code)
+                types.append(typ)
+            result = ("tuple", tuple(types))
+            self.tuple_types.add(result)
+            fields = ", ".join(f"._{i} = {c}" for i, c in enumerate(codes))
+            return f"({self.c_type(result)}){{{fields}}}", result
+        if isinstance(expr, ast.Closure):
+            return self.gen_closure(expr, expected)
+        if isinstance(expr, ast.Try):
+            self.error("'?' is only supported in let, assignment and return "
+                       "positions", expr)
         if isinstance(expr, (ast.If, ast.Match, ast.Block)):
             self.error("if/match/block as a value is only supported in let, "
                        "assignment and return positions", expr)
@@ -854,6 +1273,13 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
             if lt != "bool" or rt != "bool":
                 self.error(f"'{expr.op}' needs bool operands", expr)
             return f"({left} {expr.op} {right})", "bool"
+        folded = self.const_eval(expr)
+        if folded is not None and expr.op not in ("&&", "||"):
+            if isinstance(folded, bool):
+                return ("true" if folded else "false"), "bool"
+            if isinstance(folded, float):
+                return repr(folded), "f64"
+            return f"{int(folded)}LL", "i64"
         left, lt = self.gen_expr(expr.left)
         right, rt = self.gen_expr(expr.right)
         if expr.op == "+" and lt == "str" and rt == "str":
@@ -901,9 +1327,31 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
                 f"{len(codes)})", ("array", elem_type))
 
     def gen_struct_lit(self, expr):
+        if expr.name in self.generic_structs:
+            template = self.generic_structs[expr.name]
+            if is_struct(expected_type := getattr(expr, "_expected", None)) and \
+                    self.instantiations.get(expected_type[1], (None,))[0] == expr.name:
+                decl = self.structs[expected_type[1]]
+                return self.gen_struct_lit_typed(expr, decl, expected_type[1])
+            subst = {}
+            given = dict(expr.fields)
+            for fname, tref in template.fields:
+                if fname in given:
+                    _, typ = self.gen_expr(given[fname])
+                    self.unify(tref, typ, template.type_params, subst, expr)
+            missing = [tp for tp in template.type_params if tp not in subst]
+            if missing:
+                self.error(f"cannot infer type parameter(s) {missing} for "
+                           f"{expr.name}; add a type annotation", expr)
+            args = tuple(subst[tp] for tp in template.type_params)
+            result = self.instantiate_struct(expr.name, args, expr)
+            return self.gen_struct_lit_typed(expr, self.structs[result[1]], result[1])
         if expr.name not in self.structs:
             self.error(f"unknown struct '{expr.name}'", expr)
         decl = self.structs[expr.name]
+        return self.gen_struct_lit_typed(expr, decl, expr.name)
+
+    def gen_struct_lit_typed(self, expr, decl, type_name_):
         given = dict(expr.fields)
         parts = []
         for fname, ftype in decl.resolved_fields:
@@ -915,7 +1363,7 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
         extra = set(given) - {f for f, _ in decl.resolved_fields}
         if extra:
             self.error(f"unknown field(s) {sorted(extra)} in {expr.name} literal", expr)
-        return f"(Blood_{expr.name}){{{', '.join(parts)}}}", ("struct", expr.name)
+        return f"(Blood_{type_name_}){{{', '.join(parts)}}}", ("struct", type_name_)
 
     def gen_variant_lit(self, expr, expected):
         enum_name = expr.enum_name
@@ -928,8 +1376,29 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
                 if len(matches) == 1:
                     enum_name = matches[0]
                 else:
-                    self.error(f"cannot infer which enum '.{expr.variant}' "
-                               "belongs to; add a type annotation", expr)
+                    generic_matches = [
+                        name for name, decl in self.generic_enums.items()
+                        if any(v == expr.variant for v, _ in decl.variants)]
+                    if len(generic_matches) == 1 and expr.arg is not None:
+                        gname = generic_matches[0]
+                        template = self.generic_enums[gname]
+                        subst = {}
+                        for vname, tref in template.variants:
+                            if vname == expr.variant and tref is not None:
+                                _, typ = self.gen_expr(expr.arg)
+                                self.unify(tref, typ, template.type_params,
+                                           subst, expr)
+                        if all(tp in subst for tp in template.type_params):
+                            args = tuple(subst[tp] for tp in template.type_params)
+                            result = self.instantiate_enum(gname, args, expr)
+                            enum_name = result[1]
+                        else:
+                            self.error(f"cannot infer type parameters for "
+                                       f"'.{expr.variant}'; add a type annotation",
+                                       expr)
+                    else:
+                        self.error(f"cannot infer which enum '.{expr.variant}' "
+                                   "belongs to; add a type annotation", expr)
         if enum_name not in self.enums:
             self.error(f"unknown enum '{enum_name}'", expr)
         decl = self.enums[enum_name]
@@ -954,6 +1423,11 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
                 and expr.obj.name not in self.consts:
             self.error(f"undefined name '{expr.obj.name}'", expr.obj)
         obj_code, obj_type = self.gen_expr(expr.obj)
+        if is_tuple(obj_type):
+            if expr.name.isdigit() and int(expr.name) < len(obj_type[1]):
+                idx = int(expr.name)
+                return f"{obj_code}._{idx}", obj_type[1][idx]
+            self.error(f"tuple has no element '{expr.name}'", expr)
         if is_struct(obj_type):
             decl = self.structs[obj_type[1]]
             for fname, ftype in decl.resolved_fields:
@@ -976,62 +1450,391 @@ static BloodArray_{suffix} blood_slice_array_{suffix}(BloodArray_{suffix} arr, i
             return ".".join(reversed(parts))
         return None
 
+    def gen_closure(self, expr, expected):
+        param_types = []
+        for i, param in enumerate(expr.params):
+            if param.type is not None:
+                param_types.append(self.resolve_type(param.type, param))
+            elif is_fn(expected) and i < len(expected[1]):
+                param_types.append(expected[1][i])
+            else:
+                self.error("closure parameter needs a type annotation", param)
+        ret = self.resolve_type(expr.ret, expr) if expr.ret else \
+            (expected[2] if is_fn(expected) else None)
+        saved_scopes, saved_ret = self.scopes, self.current_ret
+        saved_loop = self.loop_depth
+        self.scopes = [{}]
+        name = self.fresh("closure")
+        for param, ptype in zip(expr.params, param_types):
+            self.declare(param.name, Var(f"blood_p_{param.name}", ptype, False), param)
+        lines = []
+        if isinstance(expr.body, ast.Block):
+            if ret is None:
+                self.current_ret = "void"
+                self.gen_block_into(expr.body, lines)
+            else:
+                self.current_ret = ret
+                self.gen_block_into(expr.body, lines, tail_as_return=True)
+        else:
+            code, typ = self.gen_expr(expr.body, expected=ret)
+            if ret is None:
+                ret = typ
+            lines.append(f"return {self.cast(code, typ, ret)};")
+        self.scopes, self.current_ret, self.loop_depth = saved_scopes, saved_ret, saved_loop
+        fn_type = ("fn", tuple(param_types), ret or "void")
+        self.fn_types.add(fn_type)
+        params = ", ".join(
+            f"{self.c_type(t)} blood_p_{param.name}"
+            for param, t in zip(expr.params, param_types)) or "void"
+        indented = "\n".join("    " + line if line else line
+                             for line in "\n".join(lines).split("\n"))
+        self.extra_bodies.append(
+            f"static {self.c_type(fn_type[2])} {name}({params}) {{\n{indented}\n}}")
+        return name, fn_type
+
+    def instantiate_generic_fn(self, name, arg_types, node):
+        template = self.generic_fns[name]
+        subst = {}
+        for param, actual in zip(template.params, arg_types):
+            self.unify(param.type, actual, template.type_params, subst, node)
+        missing = [tp for tp in template.type_params if tp not in subst]
+        if missing:
+            self.error(f"cannot infer type parameter(s) {missing} for {name}",
+                       node)
+        args = tuple(subst[tp] for tp in template.type_params)
+        mangled = name + "_" + "_".join(self.type_suffix(a) for a in args)
+        if mangled not in self.functions:
+            decl = ast.FnDecl(name=mangled, params=template.params,
+                              ret=template.ret, body=template.body)
+            decl.resolved_params = [
+                (param.name, self.substitute(param.type, subst, node), param.mut)
+                for param in template.params]
+            decl.resolved_ret = self.substitute(template.ret, subst, node) \
+                if template.ret else "void"
+            self.functions[mangled] = decl
+            self.pending_bodies.append(decl)
+        return self.functions[mangled]
+
+    def call_function(self, decl, expr):
+        if len(expr.args) != len(decl.resolved_params):
+            self.error(f"{decl.name} takes {len(decl.resolved_params)} "
+                       f"argument(s), got {len(expr.args)}", expr)
+        codes = []
+        for arg, mut_arg, param, (pname, ptype, pmut) in zip(
+                expr.args, expr.mut_args, decl.params, decl.resolved_params):
+            self.check_refinement(self.alias_of(param.type), arg)
+            if pmut and (is_struct(ptype) or is_enum(ptype) or is_array(ptype)):
+                if not mut_arg:
+                    self.error(f"parameter '{pname}' of {decl.name} is mut; "
+                               f"pass it as 'mut <variable>'", arg)
+                if not isinstance(arg, ast.Ident):
+                    self.error("a mut argument must be a variable", arg)
+                var = self.lookup(arg.name)
+                if var is None:
+                    self.error(f"undefined variable '{arg.name}'", arg)
+                if not var.mut:
+                    self.error(f"'{arg.name}' must be declared 'let mut' to "
+                               "pass it as mut", arg)
+                self.check_assignable(ptype, var.type, arg)
+                codes.append(var.c_name if var.is_ptr else f"&{var.c_name}")
+            else:
+                code, typ = self.gen_expr(arg, expected=ptype)
+                self.check_assignable(ptype, typ, arg)
+                codes.append(self.cast(code, typ, ptype))
+        return f"blood_fn_{decl.name}({', '.join(codes)})", decl.resolved_ret
+
+    def gen_method_call(self, expr, expected):
+        func = expr.func
+        method = func.name
+        if method.startswith("to_") and method[3:] in C_TYPES and not expr.args:
+            code, typ = self.gen_expr(func.obj)
+            target = method[3:]
+            if not is_num(typ):
+                self.error(f"cannot convert {type_name(typ)} with {method}()", expr)
+            return f"({self.c_type(target)})({code})", target
+        if method == "len" and not expr.args:
+            code, typ = self.gen_expr(func.obj)
+            if typ == "str":
+                return f"(int64_t)strlen({code})", "i64"
+            if is_array(typ):
+                return f"{code}.len", "i64"
+            self.error(f"len() is not available on {type_name(typ)}", expr)
+        dotted = self.dotted_name(func)
+        if dotted in ("std.println", "std.print", "io.println", "io.print"):
+            return self.gen_print(expr, newline=dotted.endswith("println"))
+        obj_code, obj_type = self.gen_expr(func.obj)
+        if obj_type == "str":
+            return self.gen_str_method(expr, obj_code, method)
+        if is_array(obj_type):
+            return self.gen_array_method(expr, obj_code, obj_type, method)
+        base_name = None
+        subst = {}
+        if is_struct(obj_type) or is_enum(obj_type):
+            base_name, args = self.instantiations.get(
+                obj_type[1], (obj_type[1], ()))
+            template = self.generic_structs.get(base_name) or \
+                self.generic_enums.get(base_name)
+            if template is not None:
+                subst = dict(zip(template.type_params, args))
+        if base_name is not None and base_name in self.impls:
+            for method_decl in self.impls[base_name]:
+                if method_decl.name == method:
+                    return self.call_method(method_decl, expr, obj_code,
+                                            obj_type, subst)
+        self.error(f"unsupported method call '.{method}()' on "
+                   f"{type_name(obj_type)}", expr)
+
+    def call_method(self, method_decl, expr, obj_code, obj_type, subst):
+        self_param = method_decl.params[0] if method_decl.params else None
+        if self_param is None or self_param.name != "self":
+            self.error(f"method {method_decl.name} must take 'self' first", expr)
+        rest_params = method_decl.params[1:]
+        if len(expr.args) != len(rest_params):
+            self.error(f"{method_decl.name} takes {len(rest_params)} "
+                       f"argument(s), got {len(expr.args)}", expr)
+        arg_values = []
+        for arg, param in zip(expr.args, rest_params):
+            expected = None
+            if not method_decl.type_params:
+                expected = self.substitute(param.type, subst, expr)
+            code, typ = self.gen_expr(arg, expected=expected)
+            arg_values.append((arg, code, typ))
+            if method_decl.type_params:
+                self.unify(param.type, typ, method_decl.type_params, subst, expr)
+        missing = [tp for tp in method_decl.type_params if tp not in subst]
+        if missing:
+            self.error(f"cannot infer type parameter(s) {missing} for "
+                       f"{method_decl.name}", expr)
+        suffix = self.type_suffix(obj_type)
+        if method_decl.type_params:
+            suffix += "_" + "_".join(
+                self.type_suffix(subst[tp]) for tp in method_decl.type_params)
+        mangled = f"{method_decl.name}_{suffix}"
+        if mangled not in self.functions:
+            decl = ast.FnDecl(name=mangled, params=method_decl.params,
+                              ret=method_decl.ret, body=method_decl.body)
+            resolved = []
+            for param in method_decl.params:
+                if param.name == "self":
+                    resolved.append(("self", obj_type, param.mut))
+                else:
+                    resolved.append((param.name,
+                                     self.substitute(param.type, subst, expr),
+                                     param.mut))
+            decl.resolved_params = resolved
+            decl.resolved_ret = self.substitute(method_decl.ret, subst, expr) \
+                if method_decl.ret else "void"
+            self.functions[mangled] = decl
+            self.pending_bodies.append(decl)
+        decl = self.functions[mangled]
+        codes = []
+        if self_param.mut and (is_struct(obj_type) or is_enum(obj_type)
+                               or is_array(obj_type)):
+            obj = expr.func.obj
+            if not isinstance(obj, ast.Ident):
+                self.error("a mut method needs a variable receiver", expr)
+            var = self.lookup(obj.name)
+            if var is None or not var.mut:
+                self.error(f"'{obj.name}' must be declared 'let mut' to call "
+                           f"mut method {method_decl.name}", expr)
+            codes.append(var.c_name if var.is_ptr else f"&{var.c_name}")
+        else:
+            codes.append(obj_code)
+        for (arg, code, typ), (_, ptype, _) in zip(
+                arg_values, decl.resolved_params[1:]):
+            self.check_assignable(ptype, typ, arg)
+            codes.append(self.cast(code, typ, ptype))
+        return f"blood_fn_{mangled}({', '.join(codes)})", decl.resolved_ret
+
+    def gen_str_method(self, expr, obj_code, method):
+        def arg_str(index=0):
+            code, typ = self.gen_expr(expr.args[index], expected="str")
+            self.check_assignable("str", typ, expr.args[index])
+            return code
+        simple = {
+            "upper": f"blood_str_upper({obj_code})",
+            "lower": f"blood_str_lower({obj_code})",
+            "trim": f"blood_str_trim({obj_code})",
+        }
+        if method in simple and not expr.args:
+            return simple[method], "str"
+        if method == "contains" and len(expr.args) == 1:
+            return f"(strstr({obj_code}, {arg_str()}) != NULL)", "bool"
+        if method == "starts_with" and len(expr.args) == 1:
+            return f"blood_str_starts_with({obj_code}, {arg_str()})", "bool"
+        if method == "ends_with" and len(expr.args) == 1:
+            return f"blood_str_ends_with({obj_code}, {arg_str()})", "bool"
+        if method == "split" and len(expr.args) == 1:
+            self.array_elems.add("str")
+            return f"blood_str_split({obj_code}, {arg_str()})", ("array", "str")
+        if method == "parse_i64" and not expr.args:
+            return f"strtoll({obj_code}, NULL, 10)", "i64"
+        if method == "parse_f64" and not expr.args:
+            return f"strtod({obj_code}, NULL)", "f64"
+        self.error(f"unsupported string method '.{method}()'", expr)
+
+    def gen_array_method(self, expr, obj_code, obj_type, method):
+        elem = obj_type[1]
+        suffix = self.type_suffix(elem)
+        self.array_elems.add(elem)
+        receiver = expr.func.obj
+        def mut_receiver():
+            if not isinstance(receiver, ast.Ident):
+                self.error(f".{method}() needs a variable receiver", expr)
+            var = self.lookup(receiver.name)
+            if var is None or not var.mut:
+                self.error(f"'{receiver.name}' must be declared 'let mut' "
+                           f"for .{method}()", expr)
+            return var.c_name if var.is_ptr else f"&{var.c_name}"
+        if method == "push" and len(expr.args) == 1:
+            code, typ = self.gen_expr(expr.args[0], expected=elem)
+            self.check_assignable(elem, typ, expr.args[0])
+            return f"blood_push_{suffix}({mut_receiver()}, {code})", "void"
+        if method == "pop" and not expr.args:
+            return f"blood_pop_{suffix}({mut_receiver()})", elem
+        if method == "contains" and len(expr.args) == 1:
+            code, typ = self.gen_expr(expr.args[0], expected=elem)
+            self.check_assignable(elem, typ, expr.args[0])
+            return f"blood_contains_{suffix}({obj_code}, {code})", "bool"
+        if method == "reverse" and not expr.args:
+            return f"blood_reverse_{suffix}({mut_receiver()})", "void"
+        if method == "sort" and not expr.args:
+            if not (is_num(elem) or elem == "str"):
+                self.error("sort() needs numeric or string elements", expr)
+            return f"blood_sort_{suffix}({mut_receiver()})", "void"
+        if method == "map" and len(expr.args) == 1:
+            code, typ = self.gen_expr(expr.args[0])
+            if not is_fn(typ) or len(typ[1]) != 1:
+                self.error("map() needs a one-argument function", expr)
+            self.check_assignable(elem, typ[1][0], expr.args[0])
+            self.map_uses.add((elem, typ[2]))
+            self.array_elems.add(typ[2])
+            return (f"blood_map_{suffix}_{self.type_suffix(typ[2])}"
+                    f"({obj_code}, {code})", ("array", typ[2]))
+        if method == "filter" and len(expr.args) == 1:
+            code, typ = self.gen_expr(expr.args[0])
+            if not is_fn(typ) or typ[2] != "bool":
+                self.error("filter() needs a function returning bool", expr)
+            self.filter_uses.add(elem)
+            return f"blood_filter_{suffix}({obj_code}, {code})", obj_type
+        if method == "fold" and len(expr.args) == 2:
+            init_code, acc_type = self.gen_expr(expr.args[0])
+            code, typ = self.gen_expr(expr.args[1])
+            if not is_fn(typ) or len(typ[1]) != 2:
+                self.error("fold() needs a two-argument function", expr)
+            self.fold_uses.add((elem, acc_type))
+            return (f"blood_fold_{suffix}_{self.type_suffix(acc_type)}"
+                    f"({obj_code}, {init_code}, {code})", acc_type)
+        if method == "join" and len(expr.args) == 1 and elem == "str":
+            sep, typ = self.gen_expr(expr.args[0], expected="str")
+            tmp = self.fresh("joined")
+            self.error("join() is not supported yet; use a loop", expr)
+        self.error(f"unsupported array method '.{method}()'", expr)
+
+    def gen_builtin(self, name, expr):
+        def args_of(types):
+            if len(expr.args) != len(types):
+                self.error(f"{name} takes {len(types)} argument(s), "
+                           f"got {len(expr.args)}", expr)
+            codes = []
+            for arg, expected in zip(expr.args, types):
+                code, typ = self.gen_expr(arg, expected=expected)
+                self.check_assignable(expected, typ, arg)
+                codes.append(self.cast(code, typ, expected))
+            return codes
+        if name in ("sqrt", "floor", "ceil"):
+            return f"{name}({args_of(['f64'])[0]})", "f64"
+        if name == "pow":
+            a, b = args_of(["f64", "f64"])
+            return f"pow({a}, {b})", "f64"
+        if name == "abs":
+            code, typ = self.gen_expr(expr.args[0]) if expr.args else ("0", "i64")
+            if typ in FLOAT_TYPES:
+                return f"fabs({code})", "f64"
+            return f"llabs({code})", "i64"
+        if name in ("min", "max") and len(expr.args) == 2:
+            a_code, a_type = self.gen_expr(expr.args[0])
+            b_code, b_type = self.gen_expr(expr.args[1], expected=a_type)
+            op = "<" if name == "min" else ">"
+            return f"(({a_code}) {op} ({b_code}) ? ({a_code}) : ({b_code}))", a_type
+        if name == "read_file":
+            return f"blood_read_file({args_of(['str'])[0]})", "str"
+        if name == "write_file":
+            a, b = args_of(["str", "str"])
+            return f"blood_write_file({a}, {b})", "bool"
+        if name == "input":
+            if expr.args:
+                code, _ = self.gen_expr(expr.args[0], expected="str")
+                return f"(printf(\"%s\", {code}), blood_input_line())", "str"
+            return "blood_input_line()", "str"
+        if name == "args":
+            self.array_elems.add("str")
+            return "blood_args()", ("array", "str")
+        if name == "env":
+            code = args_of(["str"])[0]
+            return f"(getenv({code}) ? getenv({code}) : \"\")", "str"
+        if name == "exit":
+            return f"exit((int)({args_of(['i64'])[0]}))", "void"
+        if name == "panic":
+            code = args_of(["str"])[0]
+            return (f"(fprintf(stderr, \"panic: %s\\n\", {code}), exit(1), 0)",
+                    "void")
+        if name == "now_ms":
+            return ("(int64_t)(clock() * 1000 / CLOCKS_PER_SEC)", "i64")
+        if name == "random_i64":
+            a, b = args_of(["i64", "i64"])
+            return (f"({a} + (int64_t)(rand() % (int)(({b}) - ({a}) + 1)))",
+                    "i64")
+        return None
+
     def gen_call(self, expr, expected):
         func = expr.func
         if isinstance(func, ast.FieldAccess):
-            method = func.name
-            if method.startswith("to_") and method[3:] in C_TYPES and not expr.args:
-                code, typ = self.gen_expr(func.obj)
-                target = method[3:]
-                if not is_num(typ):
-                    self.error(f"cannot convert {type_name(typ)} with {method}()", expr)
-                return f"({self.c_type(target)})({code})", target
-            if method == "len" and not expr.args:
-                code, typ = self.gen_expr(func.obj)
-                if typ == "str":
-                    return f"(int64_t)strlen({code})", "i64"
-                if is_array(typ):
-                    return f"{code}.len", "i64"
-                self.error(f"len() is not available on {type_name(typ)}", expr)
-            dotted = self.dotted_name(func)
-            if dotted in ("std.println", "std.print", "io.println", "io.print"):
-                return self.gen_print(expr, newline=dotted.endswith("println"))
-            self.error(f"unsupported method call '.{method}()'", expr)
+            return self.gen_method_call(expr, expected)
         if isinstance(func, ast.Ident):
             name = func.name
             if name in ("println", "print"):
                 return self.gen_print(expr, newline=name == "println")
-            if name in ("assert",):
-                self.error("assert is a statement, not a function", expr)
-            if name not in self.functions:
-                self.error(f"undefined function '{name}'", func)
-            decl = self.functions[name]
-            if len(expr.args) != len(decl.resolved_params):
-                self.error(f"{name} takes {len(decl.resolved_params)} argument(s), "
-                           f"got {len(expr.args)}", expr)
-            codes = []
-            for arg, mut_arg, param, (pname, ptype, pmut) in zip(
-                    expr.args, expr.mut_args, decl.params, decl.resolved_params):
-                self.check_refinement(self.alias_of(param.type), arg)
-                if pmut and (is_struct(ptype) or is_enum(ptype) or is_array(ptype)):
-                    if not mut_arg:
-                        self.error(f"parameter '{pname}' of {name} is mut; "
-                                   f"pass it as 'mut <variable>'", arg)
-                    if not isinstance(arg, ast.Ident):
-                        self.error("a mut argument must be a variable", arg)
-                    var = self.lookup(arg.name)
-                    if var is None:
-                        self.error(f"undefined variable '{arg.name}'", arg)
-                    if not var.mut:
-                        self.error(f"'{arg.name}' must be declared 'let mut' to "
-                                   "pass it as mut", arg)
-                    self.check_assignable(ptype, var.type, arg)
-                    codes.append(var.c_name if var.is_ptr else f"&{var.c_name}")
-                else:
+            var = self.lookup(name)
+            if var is not None and is_fn(var.type):
+                if len(expr.args) != len(var.type[1]):
+                    self.error(f"{name} takes {len(var.type[1])} argument(s), "
+                               f"got {len(expr.args)}", expr)
+                codes = []
+                for arg, ptype in zip(expr.args, var.type[1]):
                     code, typ = self.gen_expr(arg, expected=ptype)
                     self.check_assignable(ptype, typ, arg)
                     codes.append(self.cast(code, typ, ptype))
-            return f"blood_fn_{name}({', '.join(codes)})", decl.resolved_ret
+                return f"{var.c_name}({', '.join(codes)})", var.type[2]
+            builtin = self.gen_builtin(name, expr)
+            if builtin is not None:
+                return builtin
+            if name in self.generic_fns:
+                arg_types = []
+                codes = []
+                for arg in expr.args:
+                    code, typ = self.gen_expr(arg)
+                    codes.append((arg, code, typ))
+                    arg_types.append(typ)
+                decl = self.instantiate_generic_fn(name, arg_types, expr)
+                call_codes = []
+                for (arg, code, typ), (_, ptype, _) in zip(
+                        codes, decl.resolved_params):
+                    self.check_assignable(ptype, typ, arg)
+                    call_codes.append(self.cast(code, typ, ptype))
+                return f"blood_fn_{decl.name}({', '.join(call_codes)})", \
+                    decl.resolved_ret
+            if name not in self.functions:
+                self.error(f"undefined function '{name}'", func)
+            return self.call_function(self.functions[name], expr)
+        code, typ = self.gen_expr(func)
+        if is_fn(typ):
+            codes = []
+            for arg, ptype in zip(expr.args, typ[1]):
+                arg_code, arg_type = self.gen_expr(arg, expected=ptype)
+                self.check_assignable(ptype, arg_type, arg)
+                codes.append(self.cast(arg_code, arg_type, ptype))
+            return f"({code})({', '.join(codes)})", typ[2]
         self.error("unsupported call target", expr)
 
     def gen_print(self, expr, newline):

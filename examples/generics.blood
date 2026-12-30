@@ -1,0 +1,43 @@
+struct Box<T> {
+    value: T,
+}
+
+impl Box {
+    fn get(self) -> T {
+        self.value
+    }
+
+    fn map<U>(self, f: fn(T) -> U) -> Box<U> {
+        Box { value: f(self.value) }
+    }
+}
+
+fn identity<T>(x: T) -> T {
+    x
+}
+
+fn first<T>(values: [T]) -> Option<T> {
+    if values.len() > 0 {
+        .Some(values[0])
+    } else {
+        .None
+    }
+}
+
+pub fn main() {
+    let answer = Box { value: 41 }
+    println(answer.map(|x: i64| x + 1).get())
+    println(identity("generics work"))
+    match first([10, 20, 30]) {
+        .Some(n) => println(n)
+        .None => println("empty")
+    }
+    let pair = (7, "seven")
+    println(pair.0)
+    println(pair.1)
+}
+
+test "generic box" {
+    let b = Box { value: 2 }
+    assert b.map(|x: i64| x * 10).get() == 20
+}

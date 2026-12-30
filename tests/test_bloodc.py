@@ -6,7 +6,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from bloodc import BloodError, compile_to_c, compile_to_executable
+from bloodc import BloodError, check, compile_to_c, compile_to_executable
 from bloodc.lexer import tokenize
 from bloodc.parser import parse
 
@@ -231,3 +231,133 @@ class ErrorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class V02Tests(unittest.TestCase):
+    def test_generic_function_and_struct(self):
+        out = run("""
+            struct Box<T> { value: T }
+            fn identity<T>(x: T) -> T { x }
+            pub fn main() {
+                let b = Box { value: 41 }
+                println(b.value + 1)
+                println(identity("blood"))
+            }
+        """).stdout
+        self.assertEqual(out, "42\nblood\n")
+
+    def test_impl_methods_and_generic_method(self):
+        out = run("""
+            struct Box<T> { value: T }
+            impl Box {
+                fn get(self) -> T { self.value }
+                fn map<U>(self, f: fn(T) -> U) -> Box<U> {
+                    Box { value: f(self.value) }
+                }
+            }
+            pub fn main() {
+                let b = Box { value: 20 }
+                println(b.map(|x: i64| x + 22).get())
+            }
+        """).stdout
+        self.assertEqual(out, "42\n")
+
+    def test_option_and_result_with_try(self):
+        out = run("""
+            fn parse_positive(s: str) -> Result<i64, str> {
+                let n = s.parse_i64()
+                if n > 0 { .Ok(n) } else { .Err("bad") }
+            }
+            fn double_it(s: str) -> Result<i64, str> {
+                let n = parse_positive(s)?
+                .Ok(n * 2)
+            }
+            pub fn main() {
+                match double_it("21") {
+                    .Ok(n) => println(n)
+                    .Err(e) => println(e)
+                }
+                match double_it("-1") {
+                    .Ok(n) => println(n)
+                    .Err(e) => println(e)
+                }
+            }
+        """).stdout
+        self.assertEqual(out, "42\nbad\n")
+
+    def test_closures_and_higher_order_arrays(self):
+        out = run("""
+            pub fn main() {
+                let xs = [1, 2, 3, 4]
+                let ys = xs.map(|x: i64| x * 10)
+                           .filter(|x: i64| x > 15)
+                println(ys.fold(0, |acc: i64, x: i64| acc + x))
+                let add = |a: i64, b: i64| a + b
+                println(add(19, 23))
+            }
+        """).stdout
+        self.assertEqual(out, "90\n42\n")
+
+    def test_array_and_string_stdlib(self):
+        out = run("""
+            pub fn main() {
+                let mut xs = [3, 1, 2]
+                xs.push(0)
+                xs.sort()
+                println(xs[0])
+                println(xs.pop())
+                println(xs.contains(2))
+                println("  Hello ".trim().upper())
+                println("a,b,c".split(",").len())
+                println("blood".starts_with("bl"))
+            }
+        """).stdout
+        self.assertEqual(out, "0\n3\ntrue\nHELLO\n3\ntrue\n")
+
+    def test_tuples(self):
+        out = run("""
+            fn divmod(a: i64, b: i64) -> (i64, i64) { (a / b, a % b) }
+            pub fn main() {
+                let pair = divmod(17, 5)
+                println(pair.0)
+                println(pair.1)
+            }
+        """).stdout
+        self.assertEqual(out, "3\n2\n")
+
+    def test_math_and_file_io(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "data.txt")
+            out = run(f"""
+                pub fn main() {{
+                    println(sqrt(81.0))
+                    println(write_file("{path}", "blood"))
+                    println(read_file("{path}"))
+                    println(max(3, 9))
+                }}
+            """).stdout
+            self.assertEqual(out, "9\ntrue\nblood\n9\n")
+
+    def test_imports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "lib.blood"), "w") as fh:
+                fh.write("pub fn square(n: i64) -> i64 { n * n }\n")
+            main = os.path.join(tmp, "main.blood")
+            source = 'import "lib.blood"\npub fn main() { println(square(6)) }\n'
+            with open(main, "w") as fh:
+                fh.write(source)
+            exe = os.path.join(tmp, "prog")
+            compile_to_executable(source, exe, filename=main)
+            out = subprocess.run([exe], capture_output=True, text=True,
+                                 check=True).stdout
+            self.assertEqual(out, "36\n")
+
+    def test_error_has_source_snippet(self):
+        try:
+            check("pub fn main() {\n    println(nope)\n}\n")
+            self.fail("expected BloodError")
+        except BloodError as exc:
+            formatted = exc.format_with_source(
+                "pub fn main() {\n    println(nope)\n}\n")
+            self.assertIn("println(nope)", formatted)
+            self.assertIn("^", formatted)

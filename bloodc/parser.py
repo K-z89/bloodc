@@ -18,6 +18,7 @@ class Program(Node):
 @dataclass
 class FnDecl(Node):
     name: str = ""
+    type_params: list = field(default_factory=list)
     params: list = field(default_factory=list)
     ret: object = None
     body: object = None
@@ -34,12 +35,14 @@ class Param(Node):
 @dataclass
 class StructDecl(Node):
     name: str = ""
+    type_params: list = field(default_factory=list)
     fields: list = field(default_factory=list)
 
 
 @dataclass
 class EnumDecl(Node):
     name: str = ""
+    type_params: list = field(default_factory=list)
     variants: list = field(default_factory=list)
 
 
@@ -61,6 +64,34 @@ class TypeAlias(Node):
 class TestDecl(Node):
     name: str = ""
     body: object = None
+
+
+@dataclass
+class ImplDecl(Node):
+    name: str = ""
+    methods: list = field(default_factory=list)
+
+
+@dataclass
+class ImportDecl(Node):
+    path: str = ""
+
+
+@dataclass
+class TupleLit(Node):
+    items: list = field(default_factory=list)
+
+
+@dataclass
+class Closure(Node):
+    params: list = field(default_factory=list)
+    ret: object = None
+    body: object = None
+
+
+@dataclass
+class Try(Node):
+    expr: object = None
 
 
 @dataclass
@@ -328,11 +359,18 @@ class Parser:
 
     def parse_decl(self):
         self.skip_attributes()
+        if self.check("import") and self.peek().kind == "str":
+            start = self.advance()
+            path = self.advance().value
+            self.match(";")
+            return self.node(ImportDecl, start, path=path)
         if self.match("use", "import"):
             while not self.check(";", "eof"):
                 self.advance()
             self.match(";")
             return None
+        if self.check("impl"):
+            return self.parse_impl()
         public = bool(self.match("pub"))
         if self.check("fn"):
             return self.parse_fn(public)
@@ -348,17 +386,47 @@ class Parser:
             return self.parse_test()
         self.error(f"expected a declaration, found {self.describe(self.cur)}")
 
+    def parse_type_params(self):
+        params = []
+        if self.match("<"):
+            while not self.check(">"):
+                params.append(self.expect("ident", "type parameter").value)
+                if not self.match(","):
+                    break
+            self.expect(">")
+        return params
+
+    def parse_impl(self):
+        start = self.expect("impl")
+        self.parse_type_params()
+        name = self.expect("ident", "type name").value
+        if self.check("<"):
+            self.skip_balanced("<", ">")
+        self.expect("{")
+        methods = []
+        while not self.check("}"):
+            self.skip_attributes()
+            public = bool(self.match("pub"))
+            methods.append(self.parse_fn(public))
+        self.expect("}")
+        return self.node(ImplDecl, start, name=name, methods=methods)
+
     def parse_fn(self, public):
         start = self.expect("fn")
         name = self.expect("ident", "function name").value
-        if self.check("<"):
-            self.skip_balanced("<", ">")
+        type_params = self.parse_type_params()
         self.expect("(")
         params = []
         while not self.check(")"):
             pstart = self.cur
             mut = bool(self.match("mut"))
             self.match("move")
+            if self.check("self"):
+                self.advance()
+                params.append(self.node(Param, pstart, name="self", type=None, mut=mut))
+                if not self.match(","):
+                    break
+                continue
             pname = self.expect("ident", "parameter name").value
             self.expect(":", "':' after parameter name")
             ptype = self.parse_type()
@@ -375,13 +443,12 @@ class Parser:
                 self.skip_balanced("{", "}")
         body = self.parse_block()
         return self.node(FnDecl, start, name=name, params=params, ret=ret,
-                         body=body, public=public)
+                         body=body, public=public, type_params=type_params)
 
     def parse_struct(self):
         start = self.expect("struct")
         name = self.expect("ident", "struct name").value
-        if self.check("<"):
-            self.skip_balanced("<", ">")
+        type_params = self.parse_type_params()
         self.expect("{")
         fields = []
         while not self.check("}"):
@@ -394,13 +461,12 @@ class Parser:
             self.match(",")
             self.match(";")
         self.expect("}")
-        return self.node(StructDecl, start, name=name, fields=fields)
+        return self.node(StructDecl, start, name=name, fields=fields, type_params=type_params)
 
     def parse_enum(self):
         start = self.expect("enum")
         name = self.expect("ident", "enum name").value
-        if self.check("<"):
-            self.skip_balanced("<", ">")
+        type_params = self.parse_type_params()
         self.expect("{")
         variants = []
         while not self.check("}"):
@@ -413,7 +479,7 @@ class Parser:
             self.match(",")
             self.match(";")
         self.expect("}")
-        return self.node(EnumDecl, start, name=name, variants=variants)
+        return self.node(EnumDecl, start, name=name, variants=variants, type_params=type_params)
 
     def parse_const(self):
         start = self.expect("const")
@@ -456,10 +522,31 @@ class Parser:
                     self.advance()
             self.expect("]")
             return self.node(TypeRef, start, name="slice", elem=elem)
+        if self.check("fn"):
+            self.advance()
+            self.expect("(")
+            params = []
+            while not self.check(")"):
+                params.append(self.parse_type())
+                if not self.match(","):
+                    break
+            self.expect(")")
+            ret = None
+            if self.match("->"):
+                ret = self.parse_type()
+            return self.node(TypeRef, start, name="fn", args=params, elem=ret)
         if self.match("("):
             if self.match(")"):
                 return self.node(TypeRef, start, name="void")
             inner = self.parse_type()
+            if self.match(","):
+                items = [inner]
+                while not self.check(")"):
+                    items.append(self.parse_type())
+                    if not self.match(","):
+                        break
+                self.expect(")")
+                return self.node(TypeRef, start, name="tuple", args=items)
             self.expect(")")
             return inner
         name = self.expect("ident", "type name").value
@@ -581,11 +668,18 @@ class Parser:
         while True:
             tok = self.cur
             same_line = self.pos == 0 or self.tokens[self.pos - 1].line == tok.line
-            if not same_line:
+            chained_method = self.check(".") and self.peek().kind == "ident" \
+                and self.peek().value[:1].islower()
+            if not same_line and not chained_method:
                 break
             if self.check(".") and self.peek().kind == "ident":
                 self.advance()
                 name = self.advance().value
+                expr = self.node(FieldAccess, tok, obj=expr, name=name)
+                continue
+            if self.check(".") and self.peek().kind == "int":
+                self.advance()
+                name = str(self.advance().value)
                 expr = self.node(FieldAccess, tok, obj=expr, name=name)
                 continue
             if self.check("("):
@@ -621,6 +715,7 @@ class Parser:
                 continue
             if self.check("?"):
                 self.advance()
+                expr = self.node(Try, tok, expr=expr)
                 continue
             if self.check("as"):
                 self.advance()
@@ -667,8 +762,18 @@ class Parser:
             if self.match(")"):
                 return self.node(Literal, tok, value=None, kind="void")
             expr = self.parse_expr()
+            if self.match(","):
+                items = [expr]
+                while not self.check(")"):
+                    items.append(self.parse_expr())
+                    if not self.match(","):
+                        break
+                self.expect(")")
+                return self.node(TupleLit, tok, items=items)
             self.expect(")")
             return expr
+        if self.check("|", "||"):
+            return self.parse_closure()
         if self.check("["):
             self.advance()
             items = []
@@ -690,6 +795,9 @@ class Parser:
             elif self.check("{"):
                 self.skip_balanced("{", "}")
             return self.node(VariantLit, tok, enum_name=None, variant=variant, arg=arg)
+        if self.check("self"):
+            self.advance()
+            return self.node(Ident, tok, name="self")
         if self.check("ident"):
             name = self.advance().value
             if not no_struct and self.check("{") and self.peek().kind == "ident" \
@@ -719,6 +827,32 @@ class Parser:
             return self.node(Ident, tok, name=name)
         self.error(f"expected an expression, found {self.describe(tok)}")
 
+    def parse_closure(self):
+        tok = self.cur
+        params = []
+        if self.match("||"):
+            pass
+        else:
+            self.expect("|")
+            while not self.check("|"):
+                pstart = self.cur
+                pname = self.expect("ident", "parameter name").value
+                ptype = None
+                if self.match(":"):
+                    ptype = self.parse_type()
+                params.append(self.node(Param, pstart, name=pname, type=ptype))
+                if not self.match(","):
+                    break
+            self.expect("|")
+        ret = None
+        if self.match("->"):
+            ret = self.parse_type()
+        if self.check("{"):
+            body = self.parse_block()
+        else:
+            body = self.parse_expr()
+        return self.node(Closure, tok, params=params, ret=ret, body=body)
+
     def parse_if(self):
         tok = self.expect("if")
         cond = self.parse_expr(no_struct=True)
@@ -741,6 +875,8 @@ class Parser:
             self.expect("=>")
             if self.check("{"):
                 body = self.parse_block()
+            elif self.check("assert", "return", "break", "continue"):
+                body = self.parse_stmt()
             else:
                 body = self.parse_expr()
             arms.append(self.node(Arm, tok, pattern=pattern, body=body))

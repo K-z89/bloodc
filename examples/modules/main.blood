@@ -1,0 +1,6 @@
+import "mathlib.blood"
+
+pub fn main() {
+    println(square(9))
+    println(cube(4))
+}
