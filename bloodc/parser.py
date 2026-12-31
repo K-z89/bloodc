@@ -137,6 +137,7 @@ class If(Node):
 class While(Node):
     cond: object = None
     body: object = None
+    label: object = None
 
 
 @dataclass
@@ -144,21 +145,24 @@ class For(Node):
     var: str = ""
     iterable: object = None
     body: object = None
+    label: object = None
+    names: list = field(default_factory=list)
 
 
 @dataclass
 class Loop(Node):
     body: object = None
+    label: object = None
 
 
 @dataclass
 class Break(Node):
-    pass
+    label: object = None
 
 
 @dataclass
 class Continue(Node):
-    pass
+    label: object = None
 
 
 @dataclass
@@ -252,6 +256,7 @@ class Match(Node):
 class Arm(Node):
     pattern: object = None
     body: object = None
+    guard: object = None
 
 
 @dataclass
@@ -614,10 +619,16 @@ class Parser:
             return self.node(Return, tok, value=self.parse_expr())
         if self.check("break"):
             self.advance()
-            return self.node(Break, tok)
+            label = self.advance().value if self.check("label") else None
+            return self.node(Break, tok, label=label)
         if self.check("continue"):
             self.advance()
-            return self.node(Continue, tok)
+            label = self.advance().value if self.check("label") else None
+            return self.node(Continue, tok, label=label)
+        label = None
+        if self.check("label") and self.peek().kind == ":":
+            label = self.advance().value
+            self.advance()
         if self.check("assert"):
             self.advance()
             return self.node(Assert, tok, expr=self.parse_expr())
@@ -625,20 +636,29 @@ class Parser:
             self.advance()
             cond = self.parse_expr(no_struct=True)
             body = self.parse_block()
-            return self.node(While, tok, cond=cond, body=body)
+            return self.node(While, tok, cond=cond, body=body, label=label)
         if self.check("loop"):
             self.advance()
-            return self.node(Loop, tok, body=self.parse_block())
+            return self.node(Loop, tok, body=self.parse_block(), label=label)
         if self.check("for"):
             self.advance()
-            if self.check("ident"):
+            names = []
+            if self.match("("):
+                while not self.check(")"):
+                    names.append(self.expect("ident", "variable name").value)
+                    if not self.match(","):
+                        break
+                self.expect(")")
+                var_name = ""
+            elif self.check("ident"):
                 var_name = self.advance().value
             else:
                 self.error("expected loop variable")
             self.expect("in")
             iterable = self.parse_expr(no_struct=True)
             body = self.parse_block()
-            return self.node(For, tok, var=var_name, iterable=iterable, body=body)
+            return self.node(For, tok, var=var_name, iterable=iterable,
+                             body=body, label=label, names=names)
         expr = self.parse_expr()
         if self.cur.kind in ASSIGN_OPS:
             op = self.advance().kind
@@ -922,6 +942,9 @@ class Parser:
         arms = []
         while not self.check("}"):
             pattern = self.parse_pattern()
+            guard = None
+            if self.match("if"):
+                guard = self.parse_expr(no_struct=True)
             self.expect("=>")
             if self.check("{"):
                 body = self.parse_block()
@@ -929,7 +952,8 @@ class Parser:
                 body = self.parse_stmt()
             else:
                 body = self.parse_expr()
-            arms.append(self.node(Arm, tok, pattern=pattern, body=body))
+            arms.append(self.node(Arm, tok, pattern=pattern, body=body,
+                                  guard=guard))
             self.match(",")
         self.expect("}")
         return self.node(Match, tok, scrutinee=scrutinee, arms=arms)
@@ -967,10 +991,22 @@ class Parser:
         if self.check("int", "str", "true", "false"):
             self.advance()
             value = tok.value if tok.kind in ("int", "str") else tok.kind == "true"
+            if tok.kind == "int" and self.check("..", "..="):
+                inclusive = self.advance().kind == "..="
+                neg = bool(self.match("-"))
+                end = self.expect("int", "range pattern end").value
+                return self.node(Pattern, tok, kind="range",
+                                 value=(value, -end if neg else end, inclusive))
             return self.node(Pattern, tok, kind="literal", value=value)
         if self.check("-") and self.peek().kind == "int":
             self.advance()
             value = -self.advance().value
+            if self.check("..", "..="):
+                inclusive = self.advance().kind == "..="
+                neg = bool(self.match("-"))
+                end = self.expect("int", "range pattern end").value
+                return self.node(Pattern, tok, kind="range",
+                                 value=(value, -end if neg else end, inclusive))
             return self.node(Pattern, tok, kind="literal", value=value)
         if self.check("ident"):
             name = self.advance().value
