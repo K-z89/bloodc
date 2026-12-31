@@ -141,6 +141,14 @@ def tokenize(source, filename=None):
                 tokens.append(Token("int", int(text), start_line, start_col, suffix))
             continue
 
+        if ch == "'" and i + 1 < n and (source[i+1].isalpha() or source[i+1] == "_"):
+            advance()
+            start = i
+            while i < n and (source[i].isalnum() or source[i] == "_"):
+                advance()
+            tokens.append(Token("label", source[start:i], start_line, start_col))
+            continue
+
         if ch.isalpha() or ch == "_":
             start = i
             while i < n and (source[i].isalnum() or source[i] == "_"):
