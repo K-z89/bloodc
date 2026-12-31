@@ -440,3 +440,123 @@ class V03Tests(unittest.TestCase):
         formatted = format_source("pub fn main() {\nprintln(1)\n}\n")
         self.assertEqual(formatted, "pub fn main() {\n    println(1)\n}\n")
         self.assertIn('"FnDecl"', ast_to_json("pub fn main() { }"))
+
+
+class V04Tests(unittest.TestCase):
+    def assert_output(self, source, expected):
+        result = run(source)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, expected)
+
+    def test_match_guards_and_range_patterns(self):
+        self.assert_output("""
+            fn grade(s: i64) -> str {
+                let g: str = match s {
+                    90..=100 => "A",
+                    80..90 => "B",
+                    x if x >= 60 => "D",
+                    _ => "F",
+                }
+                return g
+            }
+            pub fn main() {
+                println(grade(95)) println(grade(80))
+                println(grade(61)) println(grade(3))
+            }
+        """, "A\nB\nD\nF\n")
+
+    def test_labeled_break_continue(self):
+        self.assert_output("""
+            pub fn main() {
+                let mut total = 0
+                'outer: for i in 0..5 {
+                    for j in 0..5 {
+                        if j == 2 { continue 'outer }
+                        if i == 3 { break 'outer }
+                        total += 1
+                    }
+                }
+                println(total)
+                let mut n = 0
+                'rows: while n < 10 {
+                    n += 1
+                    if n == 3 { continue 'rows }
+                    if n == 5 { break 'rows }
+                }
+                println(n)
+            }
+        """, "6\n5\n")
+
+    def test_for_destructuring(self):
+        self.assert_output("""
+            pub fn main() {
+                let pairs = [(1, "one"), (2, "two")]
+                for (n, word) in pairs {
+                    println(to_str(n) + "=" + word)
+                }
+            }
+        """, "1=one\n2=two\n")
+
+    def test_option_result_combinators(self):
+        self.assert_output("""
+            pub fn main() {
+                let some: Option<i64> = .Some(21)
+                let none: Option<i64> = .None
+                println(some.map(|x: i64| -> i64 { x * 2 }).unwrap_or(0))
+                println(none.unwrap_or(-1))
+                println(some.is_some())
+                println(none.is_none())
+                let ok: Result<i64, str> = .Ok(7)
+                println(ok.and_then(|x: i64| -> Result<i64, str> { .Ok(x + 1) }).unwrap())
+                println(ok.is_ok())
+            }
+        """, "42\n-1\ntrue\ntrue\n8\ntrue\n")
+
+    def test_string_and_array_methods(self):
+        self.assert_output("""
+            pub fn main() {
+                println("ha".repeat(3))
+                println("7".pad_left(3, "0"))
+                println("7".pad_right(3, "."))
+                println(["blood", "is", "fun"].join(" "))
+                let nums = [5, 2, 8, 1, 9]
+                println(nums.min()) println(nums.max())
+                println(nums.first()) println(nums.last())
+                println(nums.reversed().first())
+                println(nums.take(2).sum())
+                println(nums.drop(3).len())
+                println("a\\nb".lines().len())
+                println("hello".index_of("ll"))
+            }
+        """, "hahaha\n007\n7..\nblood is fun\n1\n9\n5\n9\n9\n7\n2\n2\n2\n")
+
+    def test_stdlib_v04(self):
+        self.assert_output("""
+            pub fn main() {
+                println(base64_encode("blood"))
+                println(base64_decode("Ymxvb2Q="))
+                println(json_escape("a\\"b"))
+                println(path_basename("/home/kian/main.blood"))
+                println(path_dirname("/home/kian/main.blood"))
+                println(path_extension("/home/kian/main.blood"))
+                println(gcd(48, 36))
+                println(clamp(150, 0, 100))
+                println(sign(-5))
+                println(hash_str("blood") == hash_str("blood"))
+            }
+        """, 'Ymxvb2Q=\nblood\n"a\\"b"\nmain.blood\n/home/kian\nblood\n12\n100\n-1\ntrue\n')
+
+    def test_did_you_mean(self):
+        with self.assertRaises(BloodError) as ctx:
+            run("pub fn main() { let count = 1 println(cuont) }")
+        self.assertIn("did you mean 'count'", str(ctx.exception))
+
+    def test_formatter_string_braces_and_repl_help(self):
+        from bloodc.tools import format_source, repl
+        formatted = format_source('pub fn main() {\nprintln("}")\nprintln(1)\n}\n')
+        self.assertIn('    println(1)', formatted)
+        inputs = iter([":help", ":clear", "exit"])
+        out = []
+        repl(input_fn=lambda prompt="": next(inputs),
+             print_fn=lambda *a, **k: out.append(" ".join(str(x) for x in a)))
+        self.assertTrue(any(":clear" in line for line in out))
