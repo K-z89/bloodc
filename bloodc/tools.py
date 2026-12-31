@@ -39,7 +39,17 @@ def format_source(source):
         if stripped.startswith("}"):
             depth = max(depth - 1, 0)
         lines.append("    " * depth + stripped)
-        opens = stripped.count("{") - stripped.count("}")
+        code_only = []
+        in_str = False
+        prev = ""
+        for ch in stripped:
+            if ch == '"' and prev != "\\":
+                in_str = not in_str
+            if not in_str:
+                code_only.append(ch)
+            prev = ch
+        code_only = "".join(code_only).split("//")[0]
+        opens = code_only.count("{") - code_only.count("}")
         if opens > 0:
             depth += opens
         elif opens < 0 and not stripped.startswith("}"):
@@ -54,7 +64,7 @@ DECL_STARTERS = ("fn ", "pub fn", "struct ", "enum ", "impl ", "const ",
 
 
 def repl(input_fn=input, print_fn=print):
-    print_fn("bloodc REPL — type Blood code, 'exit' to quit")
+    print_fn("bloodc REPL — type Blood code, :help for commands, 'exit' to quit")
     decls = []
     statements = []
     printed = ""
@@ -65,8 +75,19 @@ def repl(input_fn=input, print_fn=print):
             print_fn("")
             return 0
         stripped = line.strip()
-        if stripped in ("exit", "quit"):
+        if stripped in ("exit", "quit", ":exit", ":quit"):
             return 0
+        if stripped == ":help":
+            print_fn(":help  this help\n:clear forget declarations & statements\n"
+                     ":decls list declarations\n:exit  quit")
+            continue
+        if stripped == ":clear":
+            decls.clear(); statements.clear(); printed = ""
+            print_fn("cleared")
+            continue
+        if stripped == ":decls":
+            print_fn("\n".join(decls) if decls else "(no declarations)")
+            continue
         if not stripped:
             continue
         is_decl = stripped.startswith(DECL_STARTERS)
