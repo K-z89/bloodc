@@ -1,0 +1,64 @@
+// 🩸 bloodc 0.4 showcase — guards, ranges, labels, combinators & friends
+fn grade(score: i64) -> str {
+    let label: str = match score {
+        90..=100 => "A",
+        80..90 => "B",
+        70..80 => "C",
+        x if x >= 60 => "D",
+        _ => "F",
+    }
+    return label
+}
+
+pub fn main() {
+    println(grade(95))
+    println(grade(85))
+    println(grade(61))
+    println(grade(12))
+
+    // labeled break / continue
+    let mut total = 0
+    'outer: for i in 0..5 {
+        for j in 0..5 {
+            if j == 2 { continue 'outer }
+            if i == 3 { break 'outer }
+            total += 1
+        }
+    }
+    println(total)
+
+    // destructuring in for
+    let pairs = [(1, "one"), (2, "two"), (3, "three")]
+    for (n, word) in pairs {
+        println(to_str(n) + "=" + word)
+    }
+
+    // Option / Result combinators
+    let some: Option<i64> = .Some(21)
+    let none: Option<i64> = .None
+    println(some.map(|x: i64| -> i64 { x * 2 }).unwrap_or(0))
+    println(none.unwrap_or(-1))
+    println(some.is_some())
+    let ok: Result<i64, str> = .Ok(7)
+    println(ok.and_then(|x: i64| -> Result<i64, str> { .Ok(x + 1) }).unwrap())
+
+    // strings & arrays
+    println("ha".repeat(3))
+    println("7".pad_left(3, "0"))
+    println(["blood", "is", "fun"].join(" "))
+    let nums = [5, 2, 8, 1, 9]
+    println(nums.min())
+    println(nums.max())
+    println(nums.reversed().first())
+    println(nums.take(2).sum())
+    println(nums.drop(3).len())
+
+    // stdlib
+    println(base64_encode("blood"))
+    println(base64_decode("Ymxvb2Q="))
+    println(json_escape("a\"b"))
+    println(path_basename("/home/kian/main.blood"))
+    println(path_extension("/home/kian/main.blood"))
+    println(gcd(48, 36))
+    println(clamp(150, 0, 100))
+}
